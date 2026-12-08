@@ -87,6 +87,12 @@ pub enum ProtocolVersion {
     /// Relay servers only offer this version when configured with their relay URLs.
     #[strum(serialize = "iroh-relay-v3")]
     V3,
+    /// Version 4
+    /// - Inherits v3 URL-bound handshake signatures.
+    /// - Adds UDP data-plane session negotiation and control frames (`UdpSessionConfig`,
+    ///   `UdpSessionControl`, `UdpStateReport`).
+    #[strum(serialize = "iroh-relay-v4")]
+    V4,
 }
 
 impl ProtocolVersion {
@@ -95,7 +101,7 @@ impl ProtocolVersion {
     // This list needs to be maintained by hand; the `all_is_exhaustive` test in this module
     // asserts that the length matches the actual variant count via a `cfg(test)`-only
     // `strum::EnumCount` derive.
-    pub const ALL: &'static [Self] = &[Self::V3, Self::V2, Self::V1];
+    pub const ALL: &'static [Self] = &[Self::V4, Self::V3, Self::V2, Self::V1];
 
     /// Versions supported by the deprecated legacy handshake, newest first.
     const LEGACY: &'static [Self] = &[Self::V2, Self::V1];

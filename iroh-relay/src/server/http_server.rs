@@ -34,7 +34,7 @@ use tracing::{Instrument, debug, error, info, info_span, trace, warn};
 
 use super::{
     AllowAll, ClientRequest, DynAccessControl, SpawnError, clients::Clients,
-    streams::InvalidBucketConfig,
+    streams::InvalidBucketConfig, udp::UdpRelaySender,
 };
 use crate::{
     KeyCache,
@@ -365,6 +365,7 @@ pub(super) struct ServerBuilder {
     establish_timeout: Duration,
     min_protocol_version: ProtocolVersion,
     relay_urls: Option<RelayUrls>,
+    udp_relay: Option<UdpRelaySender>,
 }
 
 /// Socket address to bind or a pre-bound listener for [`ServerBuilder`].
@@ -422,7 +423,14 @@ impl ServerBuilder {
             establish_timeout: ESTABLISH_TIMEOUT,
             min_protocol_version: ProtocolVersion::OLDEST,
             relay_urls: None,
+            udp_relay: None,
         }
+    }
+
+    /// Configures the UDP data-plane sender shared with [`Clients`].
+    pub(super) fn udp_relay(mut self, udp_relay: UdpRelaySender) -> Self {
+        self.udp_relay = Some(udp_relay);
+        self
     }
 
     /// Sets the minimum relay protocol version to negotiate.
@@ -529,6 +537,9 @@ impl ServerBuilder {
         }
         if let Some(urls) = self.relay_urls {
             service = service.relay_urls(urls);
+        }
+        if let Some(udp_relay) = self.udp_relay {
+            service = service.udp_relay(udp_relay);
         }
         let service = service
             .build()
@@ -638,6 +649,7 @@ pub struct RelayServiceBuilder {
     metrics: Arc<Metrics>,
     min_protocol_version: ProtocolVersion,
     relay_urls: Option<RelayUrls>,
+    udp_relay: Option<UdpRelaySender>,
 }
 
 /// Error returned by [`RelayServiceBuilder::build`] when the configured minimum protocol
@@ -707,6 +719,12 @@ impl RelayServiceBuilder {
         self
     }
 
+    /// Sets the outbound UDP data-plane sender shared with [`Clients`].
+    pub(crate) fn udp_relay(mut self, sender: UdpRelaySender) -> Self {
+        self.udp_relay = Some(sender);
+        self
+    }
+
     /// Builds the [`RelayService`].
     ///
     /// Returns [`MissingRelayUrls`] if [`Self::min_protocol_version`] requires relay URLs
@@ -717,12 +735,14 @@ impl RelayServiceBuilder {
                 min_protocol_version: self.min_protocol_version
             }));
         }
+        let rate_limit = watch::Sender::new(self.rate_limit);
+        let clients = Clients::with_udp_relay(self.udp_relay, Some(rate_limit.subscribe()));
         Ok(RelayService(Arc::new(Inner {
             handlers: self.handlers,
             headers: self.headers,
-            clients: Clients::default(),
+            clients,
             write_timeout: SERVER_WRITE_TIMEOUT,
-            rate_limit: watch::Sender::new(self.rate_limit),
+            rate_limit,
             key_cache: self.key_cache,
             access: self.access,
             metrics: self.metrics,
@@ -1253,6 +1273,7 @@ impl RelayService {
             metrics: Arc::new(Metrics::default()),
             min_protocol_version: ProtocolVersion::OLDEST,
             relay_urls: None,
+            udp_relay: None,
         }
     }
 
@@ -1262,11 +1283,14 @@ impl RelayService {
     /// Passing `None` will remove rate limiting from all connections.
     pub fn set_client_rate_limit(&self, rate_limit: Option<ClientRateLimit>) {
         self.0.rate_limit.send_replace(rate_limit);
+        self.0.clients.refresh_udp_rate_limits();
     }
 
-    /// Replaces the relay URLs that [`ProtocolVersion::V3`] handshakes are verified against.
+    /// Replaces the relay URLs that [`ProtocolVersion::V3`] and [`ProtocolVersion::V4`]
+    /// handshakes are verified against.
     ///
-    /// A service built without relay URLs offers [`ProtocolVersion::V3`] from then on.
+    /// A service built without relay URLs offers [`ProtocolVersion::V3`] and
+    /// [`ProtocolVersion::V4`] from then on.
     pub fn set_relay_urls(&self, urls: RelayUrls) {
         self.0.relay_urls.send_replace(Some(urls));
     }
@@ -1932,7 +1956,17 @@ mod tests {
     async fn make_test_client(client: tokio::io::DuplexStream, key: &SecretKey) -> Result<Conn> {
         let client = crate::client::streams::MaybeTlsStream::Test(client);
         let client = tokio_websockets::ClientBuilder::new().take_over(client);
-        let client = Conn::new(client, KeyCache::test(), key, Default::default(), None).await?;
+        let client = Conn::new(
+            client,
+            KeyCache::test(),
+            key,
+            Default::default(),
+            None,
+            None,
+            crate::client::RelayUdpMode::Disabled,
+            false,
+        )
+        .await?;
         Ok(client)
     }
 

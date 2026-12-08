@@ -7,7 +7,7 @@
 //!  * server then sends [`FrameType::RelayToClientDatagram`] or [`FrameType::RelayToClientDatagramBatch`] to recipient
 //!  * server sends [`FrameType::EndpointGone`] when the other client disconnects
 
-use std::num::NonZeroU16;
+use std::{net::SocketAddr, num::NonZeroU16};
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use iroh_base::{EndpointId, KeyParsingError};
@@ -61,6 +61,11 @@ pub enum Error {
         #[error(std_err)]
         source: std::str::Utf8Error,
     },
+    #[error("Invalid control frame encoding")]
+    InvalidControlFrame {
+        #[error(std_err)]
+        source: postcard::Error,
+    },
     #[error("Received a frame not allowed in this protocol version.")]
     FrameNotAllowedInVersion,
     #[error("Too few bytes")]
@@ -103,6 +108,12 @@ pub enum RelayToClientMsg {
 
     // -- Deprecated variants --
     // We don't use `#[deprecated]` because this would throw warnings for the derived serde impls.
+    /// UDP data-plane configuration advertised by the relay server (`iroh-relay-v4`+).
+    UdpSessionConfig(UdpSessionConfig),
+    /// UDP data-plane session control directive from the relay server (`iroh-relay-v4`+).
+    UdpSessionControl(UdpSessionControl),
+
+    // -- Deprecated variants --
     /// Removed since relay-protocol-v2:
     /// A one-way message from relay to client, declaring the connection health state.
     ///
@@ -114,6 +125,96 @@ pub enum RelayToClientMsg {
         /// until a problem exists.
         problem: String,
     },
+}
+
+/// Hint describing where the client should send UDP data-plane traffic.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[non_exhaustive]
+pub enum UdpEndpointHint {
+    /// Explicit list of UDP socket addresses advertised by the relay server.
+    Explicit(Vec<SocketAddr>),
+    /// Server explicitly declares that UDP terminates on the same host IP as the WebSocket
+    /// connection, using the given UDP port.
+    SameHostPort(u16),
+}
+
+/// Server-advertised UDP data-plane session credentials and parameters (`iroh-relay-v4`).
+#[derive(derive_more::Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct UdpSessionConfig {
+    /// Optional UDP endpoint hint; `None` indicates UDP relaying is disabled on this node.
+    pub udp_endpoint: Option<UdpEndpointHint>,
+    /// Non-zero 32-bit session identifier unique to this relay connection.
+    pub session_id: u32,
+    /// Secret 256-bit key used to authenticate UDP control packets via BLAKE3 keyed MAC.
+    #[debug("[redacted]")]
+    pub session_key: [u8; 32],
+    /// Maximum inner QUIC payload size in bytes allowed over UDP (excluding the 40-byte header).
+    pub max_udp_payload: u16,
+    /// Client UDP NAT keepalive interval in milliseconds.
+    pub keepalive_interval_ms: u32,
+    /// Server-side UDP binding inactivity TTL in milliseconds.
+    pub session_ttl_ms: u32,
+}
+
+/// Control messages sent from the relay server to manage an active UDP session.
+#[derive(derive_more::Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[non_exhaustive]
+pub enum UdpSessionControl {
+    /// Rotate the UDP session identifier and MAC key without dropping the connection.
+    RotateCredentials {
+        /// New non-zero session identifier.
+        session_id: u32,
+        /// New 256-bit MAC key.
+        #[debug("[redacted]")]
+        session_key: [u8; 32],
+    },
+    /// Server observed valid session packets from an unexpected source address and requests
+    /// the client to run a two-step rebind.
+    RebindRequired,
+    /// Server requests the client to temporarily fall back to WebSocket.
+    SuspendUdp {
+        /// Advisory backoff in milliseconds before re-probing UDP.
+        retry_after_ms: u32,
+    },
+    /// Server allows the client to resume UDP probing.
+    ResumeUdp,
+    /// Placeholder for forward-compatibility with future control variants.
+    Unknown(u32),
+}
+
+impl UdpSessionControl {
+    /// Decodes a `postcard`-encoded control frame while ignoring unknown future variant tags.
+    pub(crate) fn from_postcard_bytes(bytes: &[u8]) -> Result<Self, postcard::Error> {
+        let (tag, _rest) = postcard::take_from_bytes::<u32>(bytes)?;
+        if tag <= 3 {
+            postcard::from_bytes(bytes)
+        } else {
+            Ok(Self::Unknown(tag))
+        }
+    }
+}
+
+/// Client-to-server report of client-side UDP state transitions (`iroh-relay-v4`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[non_exhaustive]
+pub enum UdpStateReport {
+    /// Client fell back to WebSocket; server should remove active UDP downlink forwarding.
+    DegradedToWs,
+    /// Placeholder for forward-compatibility with future report variants.
+    Unknown(u32),
+}
+
+impl UdpStateReport {
+    /// Decodes a `postcard`-encoded state report while ignoring unknown future variant tags.
+    #[cfg(feature = "server")]
+    pub(crate) fn from_postcard_bytes(bytes: &[u8]) -> Result<Self, postcard::Error> {
+        let (tag, _rest) = postcard::take_from_bytes::<u32>(bytes)?;
+        if tag == 0 {
+            postcard::from_bytes(bytes)
+        } else {
+            Ok(Self::Unknown(tag))
+        }
+    }
 }
 
 /// One-way message from server to client indicating issues with the relay connection.
@@ -188,6 +289,24 @@ pub enum ClientToRelayMsg {
         /// The datagrams and related metadata to relay.
         datagrams: Datagrams,
     },
+    /// Report client-side UDP state transitions to the relay server (`iroh-relay-v4`).
+    UdpStateReport(UdpStateReport),
+}
+
+fn postcard_encoded_len<T: serde::Serialize>(val: &T) -> usize {
+    struct CountWriter(usize);
+    impl std::io::Write for CountWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 += buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = CountWriter(0);
+    let _ = postcard::to_io(val, &mut counter);
+    counter.0
 }
 
 /// One or multiple datagrams being transferred via the relay.
@@ -319,6 +438,8 @@ impl RelayToClientMsg {
             Self::Pong { .. } => FrameType::Pong,
             Self::Status { .. } => FrameType::Status,
             Self::Restarting { .. } => FrameType::Restarting,
+            Self::UdpSessionConfig(_) => FrameType::UdpSessionConfig,
+            Self::UdpSessionControl(_) => FrameType::UdpSessionControl,
             Self::Health { .. } => FrameType::Health,
         }
     }
@@ -364,6 +485,19 @@ impl RelayToClientMsg {
             Self::Status(status) => {
                 dst = status.write_to(dst);
             }
+            Self::UdpSessionConfig(cfg) => {
+                dst = postcard::to_io(cfg, dst.writer())
+                    .expect("postcard serialization to BufMut never fails")
+                    .into_inner();
+            }
+            Self::UdpSessionControl(ctrl) => {
+                dst = match ctrl {
+                    UdpSessionControl::Unknown(tag) => postcard::to_io(tag, dst.writer()),
+                    known => postcard::to_io(known, dst.writer()),
+                }
+                .expect("postcard serialization to BufMut never fails")
+                .into_inner();
+            }
         }
         dst
     }
@@ -383,6 +517,9 @@ impl RelayToClientMsg {
                 + 4 // u32
             }
             Self::Health { problem } => problem.len(),
+            Self::UdpSessionConfig(cfg) => postcard_encoded_len(cfg),
+            Self::UdpSessionControl(UdpSessionControl::Unknown(tag)) => postcard_encoded_len(tag),
+            Self::UdpSessionControl(ctrl) => postcard_encoded_len(ctrl),
         };
         self.typ().encoded_len() + payload_len
     }
@@ -471,6 +608,22 @@ impl RelayToClientMsg {
                 let status = Status::from_bytes(content)?;
                 Self::Status(status)
             }
+            FrameType::UdpSessionConfig => {
+                ensure!(
+                    protocol_version >= ProtocolVersion::V4,
+                    Error::FrameNotAllowedInVersion
+                );
+                let cfg: UdpSessionConfig = postcard::from_bytes(&content)?;
+                Self::UdpSessionConfig(cfg)
+            }
+            FrameType::UdpSessionControl => {
+                ensure!(
+                    protocol_version >= ProtocolVersion::V4,
+                    Error::FrameNotAllowedInVersion
+                );
+                let ctrl = UdpSessionControl::from_postcard_bytes(&content)?;
+                Self::UdpSessionControl(ctrl)
+            }
             _ => {
                 return Err(e!(Error::InvalidFrameType { frame_type }));
             }
@@ -491,6 +644,7 @@ impl ClientToRelayMsg {
             }
             Self::Ping { .. } => FrameType::Ping,
             Self::Pong { .. } => FrameType::Pong,
+            Self::UdpStateReport(_) => FrameType::UdpStateReport,
         }
     }
 
@@ -517,6 +671,14 @@ impl ClientToRelayMsg {
             Self::Pong(data) => {
                 dst.put(&data[..]);
             }
+            Self::UdpStateReport(report) => {
+                dst = match report {
+                    UdpStateReport::Unknown(tag) => postcard::to_io(tag, dst.writer()),
+                    known => postcard::to_io(known, dst.writer()),
+                }
+                .expect("postcard serialization to BufMut never fails")
+                .into_inner();
+            }
         }
         dst
     }
@@ -528,6 +690,8 @@ impl ClientToRelayMsg {
                 32 // endpoint id
                 + datagrams.encoded_len()
             }
+            Self::UdpStateReport(UdpStateReport::Unknown(tag)) => postcard_encoded_len(tag),
+            Self::UdpStateReport(report) => postcard_encoded_len(report),
         };
         self.typ().encoded_len() + payload_len
     }
@@ -572,6 +736,10 @@ impl ClientToRelayMsg {
                 let mut data = [0u8; 8];
                 data.copy_from_slice(&content[..8]);
                 Self::Pong(data)
+            }
+            FrameType::UdpStateReport => {
+                let report = UdpStateReport::from_postcard_bytes(&content)?;
+                Self::UdpStateReport(report)
             }
             _ => {
                 return Err(e!(Error::InvalidFrameType { frame_type }));
@@ -888,6 +1056,56 @@ mod proptests {
                 try_for: Duration::from_millis(try_for.into()),
             }
         });
+        let socket_addr = prop_oneof![
+            (any::<std::net::Ipv4Addr>(), any::<u16>())
+                .prop_map(|(ip, port)| SocketAddr::from((ip, port))),
+            (any::<std::net::Ipv6Addr>(), any::<u16>())
+                .prop_map(|(ip, port)| SocketAddr::from((ip, port))),
+        ];
+        let udp_endpoint = prop_oneof![
+            Just(None),
+            vec(socket_addr, 0..4).prop_map(|v| Some(UdpEndpointHint::Explicit(v))),
+            any::<u16>().prop_map(|p| Some(UdpEndpointHint::SameHostPort(p))),
+        ];
+        let udp_session_config = (
+            udp_endpoint,
+            any::<u32>(),
+            prop::array::uniform32(any::<u8>()),
+            any::<u16>(),
+            any::<u32>(),
+            any::<u32>(),
+        )
+            .prop_map(
+                |(
+                    udp_endpoint,
+                    session_id,
+                    session_key,
+                    max_udp_payload,
+                    keepalive_interval_ms,
+                    session_ttl_ms,
+                )| {
+                    RelayToClientMsg::UdpSessionConfig(UdpSessionConfig {
+                        udp_endpoint,
+                        session_id,
+                        session_key,
+                        max_udp_payload,
+                        keepalive_interval_ms,
+                        session_ttl_ms,
+                    })
+                },
+            );
+        let udp_session_control = prop_oneof![
+            (any::<u32>(), prop::array::uniform32(any::<u8>())).prop_map(
+                |(session_id, session_key)| UdpSessionControl::RotateCredentials {
+                    session_id,
+                    session_key
+                }
+            ),
+            Just(UdpSessionControl::RebindRequired),
+            any::<u32>().prop_map(|retry_after_ms| UdpSessionControl::SuspendUdp { retry_after_ms }),
+            Just(UdpSessionControl::ResumeUdp),
+        ]
+        .prop_map(RelayToClientMsg::UdpSessionControl);
         prop_oneof![
             recv_packet,
             endpoint_gone,
@@ -895,7 +1113,9 @@ mod proptests {
             pong,
             v1health,
             restarting,
-            health
+            health,
+            udp_session_config,
+            udp_session_control,
         ]
         .boxed()
     }
@@ -909,13 +1129,17 @@ mod proptests {
         });
         let ping = prop::array::uniform8(any::<u8>()).prop_map(ClientToRelayMsg::Ping);
         let pong = prop::array::uniform8(any::<u8>()).prop_map(ClientToRelayMsg::Pong);
-        prop_oneof![send_packet, ping, pong]
+        let udp_state_report = Just(ClientToRelayMsg::UdpStateReport(UdpStateReport::DegradedToWs));
+        prop_oneof![send_packet, ping, pong, udp_state_report]
     }
 
     /// The earliest protocol version in which `frame` is allowed.
     fn allowed_version(frame: &RelayToClientMsg) -> ProtocolVersion {
         match frame {
             RelayToClientMsg::Health { .. } => ProtocolVersion::V1,
+            RelayToClientMsg::UdpSessionConfig(_) | RelayToClientMsg::UdpSessionControl(_) => {
+                ProtocolVersion::V4
+            }
             _ => ProtocolVersion::V2,
         }
     }
@@ -942,6 +1166,84 @@ mod proptests {
             result,
             Err(Error::FrameNotAllowedInVersion { .. })
         ));
+    }
+
+    #[test]
+    fn udp_control_frames_require_v4() {
+        let cfg = RelayToClientMsg::UdpSessionConfig(UdpSessionConfig {
+            udp_endpoint: Some(UdpEndpointHint::SameHostPort(3341)),
+            session_id: 42,
+            session_key: [7u8; 32],
+            max_udp_payload: 1280,
+            keepalive_interval_ms: 15_000,
+            session_ttl_ms: 45_000,
+        });
+        let ctrl = RelayToClientMsg::UdpSessionControl(UdpSessionControl::RebindRequired);
+
+        for frame in [cfg, ctrl] {
+            let encoded = frame.to_bytes().freeze();
+            for old_ver in [ProtocolVersion::V1, ProtocolVersion::V2, ProtocolVersion::V3] {
+                let res =
+                    RelayToClientMsg::from_bytes(encoded.clone(), &KeyCache::test(), old_ver);
+                assert!(matches!(res, Err(Error::FrameNotAllowedInVersion { .. })));
+            }
+            let decoded =
+                RelayToClientMsg::from_bytes(encoded, &KeyCache::test(), ProtocolVersion::V4)
+                    .unwrap();
+            assert_eq!(decoded, frame);
+        }
+    }
+
+    #[test]
+    fn udp_control_unknown_variants_ignored() {
+        let mut ctrl_buf = FrameType::UdpSessionControl.write_to(BytesMut::new());
+        ctrl_buf.extend_from_slice(&[0x09, 0xAA, 0xBB]);
+        let decoded_ctrl = RelayToClientMsg::from_bytes(
+            ctrl_buf.freeze(),
+            &KeyCache::test(),
+            ProtocolVersion::V4,
+        )
+        .unwrap();
+        assert_eq!(
+            decoded_ctrl,
+            RelayToClientMsg::UdpSessionControl(UdpSessionControl::Unknown(9))
+        );
+
+        // Truncated known variant (tag 0 = RotateCredentials) must still fail.
+        let mut bad_ctrl = FrameType::UdpSessionControl.write_to(BytesMut::new());
+        bad_ctrl.extend_from_slice(&[0x00, 0x01]);
+        assert!(matches!(
+            RelayToClientMsg::from_bytes(bad_ctrl.freeze(), &KeyCache::test(), ProtocolVersion::V4),
+            Err(Error::InvalidControlFrame { .. })
+        ));
+
+        let mut report_buf = FrameType::UdpStateReport.write_to(BytesMut::new());
+        report_buf.extend_from_slice(&[0x05, 0x11]);
+        let decoded_report =
+            ClientToRelayMsg::from_bytes(report_buf.freeze(), &KeyCache::test()).unwrap();
+        assert_eq!(
+            decoded_report,
+            ClientToRelayMsg::UdpStateReport(UdpStateReport::Unknown(5))
+        );
+
+        let re_encoded_ctrl = decoded_ctrl.to_bytes().freeze();
+        let re_decoded_ctrl =
+            RelayToClientMsg::from_bytes(re_encoded_ctrl.clone(), &KeyCache::test(), ProtocolVersion::V4)
+                .unwrap();
+        assert_eq!(
+            re_decoded_ctrl,
+            RelayToClientMsg::UdpSessionControl(UdpSessionControl::Unknown(9))
+        );
+        assert_eq!(decoded_ctrl.encoded_len(), re_encoded_ctrl.len());
+
+        let re_encoded_report = decoded_report.to_bytes().freeze();
+        let re_decoded_report =
+            ClientToRelayMsg::from_bytes(re_encoded_report.clone(), &KeyCache::test()).unwrap();
+        assert_eq!(
+            re_decoded_report,
+            ClientToRelayMsg::UdpStateReport(UdpStateReport::Unknown(5))
+        );
+        assert_eq!(decoded_report.encoded_len(), re_encoded_report.len());
     }
 
     #[proptest]

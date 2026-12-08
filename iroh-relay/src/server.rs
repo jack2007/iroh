@@ -56,6 +56,7 @@ use tracing::{Instrument, debug, error, info, info_span, instrument};
 
 use self::http_server::{BytesBody, HyperError, HyperResult, handle_accept_error};
 use crate::{
+    KeyCache,
     defaults::{DEFAULT_KEY_CACHE_CAPACITY, DEFAULT_LISTEN_BACKLOG},
     http::{AUTH_TOKEN_URL_QUERY_PARAM, ProtocolVersion, RELAY_PROBE_RELATIVE_PATH},
     quic::server::{QuicServer, QuicSpawnError, ServerHandle as QuicServerHandle},
@@ -70,11 +71,14 @@ pub(crate) mod resolver;
 pub mod streams;
 #[cfg(feature = "test-utils")]
 pub mod testing;
+pub(crate) mod ebpf;
+pub(crate) mod udp;
 
 pub use self::{
     http_server::{Handlers, MissingRelayUrls, RelayService, RelayServiceBuilder},
     metrics::{Metrics, RelayMetrics},
     resolver::{DEFAULT_CERT_RELOAD_INTERVAL, reloading_resolver},
+    udp::{EbpfFastpathConfig, UdpRelayConfig, UdpRelaySpawnError},
 };
 pub use crate::protos::handshake::{InvalidRelayUrls, RelayUrls};
 
@@ -115,6 +119,8 @@ pub struct ServerConfig {
     pub relay: Option<RelayConfig>,
     /// Configuration for the QUIC server, disabled if `None`.
     pub quic: Option<QuicConfig>,
+    /// Configuration for the `iroh-relay-v4` UDP data plane, disabled if `None`.
+    pub udp_relay: Option<UdpRelayConfig>,
     /// Socket to serve metrics on.
     #[cfg(feature = "metrics")]
     pub metrics_addr: Option<SocketAddr>,
@@ -504,6 +510,76 @@ impl QuicConfig {
     }
 }
 
+/// Pre-bound TCP/UDP listeners and pre-attached eBPF state created during single-thread startup.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct PreboundRelayEnv {
+    http_listener: Option<std::net::TcpListener>,
+    https_listener: Option<std::net::TcpListener>,
+    quic_socket: Option<std::net::UdpSocket>,
+    udp_relay: Option<udp::PreboundUdpRelay>,
+}
+
+impl PreboundRelayEnv {
+    /// Pre-binds all configured TCP/UDP listeners, attaches eBPF fastpath, and drops Linux
+    /// capabilities while the process is still single-threaded (before spawning Tokio threads).
+    pub fn bind_and_attach_single_thread(
+        http_addr: Option<SocketAddr>,
+        https_addr: Option<SocketAddr>,
+        listen_backlog: Option<u32>,
+        quic_addr: Option<SocketAddr>,
+        udp_relay_cfg: Option<UdpRelayConfig>,
+    ) -> Result<Self, SpawnError> {
+        let backlog = listen_backlog.unwrap_or(DEFAULT_LISTEN_BACKLOG);
+        let http_listener = http_addr
+            .map(|addr| prebind_tcp_listener(addr, backlog))
+            .transpose()?;
+        let https_listener = https_addr
+            .map(|addr| prebind_tcp_listener(addr, backlog))
+            .transpose()?;
+        let quic_socket = quic_addr
+            .map(prebind_quic_udp_socket)
+            .transpose()?;
+        let udp_relay = match udp_relay_cfg {
+            Some(cfg) => {
+                let mut prebound = udp::PreboundUdpRelay::bind_sockets(cfg)
+                    .map_err(|err| e!(SpawnError::UdpRelay, err))?;
+                prebound
+                    .attach_ebpf(true, true)
+                    .map_err(|err| e!(SpawnError::UdpRelay, err))?;
+                Some(prebound)
+            }
+            None => None,
+        };
+        Ok(Self {
+            http_listener,
+            https_listener,
+            quic_socket,
+            udp_relay,
+        })
+    }
+}
+
+fn prebind_tcp_listener(addr: SocketAddr, backlog: u32) -> Result<std::net::TcpListener, SpawnError> {
+    let domain = socket2::Domain::for_address(addr);
+    let socket = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))
+        .map_err(|err| e!(SpawnError::BindTcpListener { addr }, err))?;
+    #[cfg(not(windows))]
+    let _ = socket.set_reuse_address(true);
+    socket
+        .bind(&addr.into())
+        .map_err(|err| e!(SpawnError::BindTcpListener { addr }, err))?;
+    socket
+        .listen(backlog.min(i32::MAX as u32) as i32)
+        .map_err(|err| e!(SpawnError::BindTcpListener { addr }, err))?;
+    Ok(socket.into())
+}
+
+fn prebind_quic_udp_socket(addr: SocketAddr) -> Result<std::net::UdpSocket, SpawnError> {
+    std::net::UdpSocket::bind(addr)
+        .map_err(|err| e!(SpawnError::QuicSpawn, e!(QuicSpawnError::EndpointServer, err)))
+}
+
 /// TLS configuration for Relay server.
 ///
 /// Normally the Relay server accepts connections on both HTTPS and HTTP.
@@ -709,12 +785,16 @@ pub struct Server {
     https_addr: Option<SocketAddr>,
     /// The address of the QUIC server, if configured.
     quic_addr: Option<SocketAddr>,
+    /// The bound addresses of the UDP relay data plane, if configured.
+    udp_addrs: Vec<SocketAddr>,
     /// Handle to the relay server.
     relay_handle: Option<http_server::ServerHandle>,
     /// Handle to the relay service for runtime control.
     relay_service: Option<http_server::RelayService>,
     /// Handle to the quic server.
     quic_handle: Option<QuicServerHandle>,
+    /// Handle to the UDP relay worker pool.
+    udp_handle: Option<udp::UdpRelayHandle>,
     /// The main task running the server.
     supervisor: AbortOnDropHandle<Result<(), SupervisorError>>,
     metrics: RelayMetrics,
@@ -730,6 +810,8 @@ pub enum SpawnError {
     LocalAddr { source: std::io::Error },
     #[error("Failed to bind QAD listener")]
     QuicSpawn { source: QuicSpawnError },
+    #[error("Failed to initialize UDP relay data plane")]
+    UdpRelay { source: UdpRelaySpawnError },
     #[error("Failed to parse TLS header")]
     TlsHeaderParse { source: InvalidHeaderValue },
     #[error("Failed to bind TcpListener")]
@@ -778,6 +860,23 @@ pub enum SupervisorError {
 impl Server {
     /// Starts the server.
     pub async fn spawn(config: ServerConfig) -> Result<Self, SpawnError> {
+        Self::spawn_with_prebound(config, None).await
+    }
+
+    /// Starts the server using sockets and eBPF fastpath state pre-initialized on the main
+    /// thread prior to spawning multi-threaded Tokio workers.
+    #[doc(hidden)]
+    pub async fn spawn_prebound(
+        config: ServerConfig,
+        prebound: PreboundRelayEnv,
+    ) -> Result<Self, SpawnError> {
+        Self::spawn_with_prebound(config, Some(prebound)).await
+    }
+
+    async fn spawn_with_prebound(
+        config: ServerConfig,
+        prebound: Option<PreboundRelayEnv>,
+    ) -> Result<Self, SpawnError> {
         let mut tasks = JoinSet::new();
 
         let metrics = RelayMetrics::default();
@@ -798,7 +897,80 @@ impl Server {
             None
         };
 
-        let (relay_server, http_addr, tls_config) = match config.relay {
+        let mut relay_cfg_opt = config.relay;
+        let mut quic_cfg_opt = config.quic;
+        let (pre_http, pre_https, pre_quic, pre_udp) = match prebound {
+            Some(p) => (p.http_listener, p.https_listener, p.quic_socket, p.udp_relay),
+            None => (None, None, None, None),
+        };
+
+        if relay_cfg_opt.is_none() && (config.udp_relay.is_some() || pre_udp.is_some()) {
+            return Err(e!(
+                SpawnError::UdpRelay,
+                e!(UdpRelaySpawnError::InvalidConfig {
+                    reason: "udp_relay requires relay HTTP/WS server to be enabled"
+                })
+            ));
+        }
+
+        // Bind all TCP/UDP listeners BEFORE attaching eBPF & dropping Linux capabilities.
+        if let Some(ref mut relay_config) = relay_cfg_opt {
+            let backlog = relay_config
+                .listen_backlog
+                .unwrap_or(DEFAULT_LISTEN_BACKLOG);
+            if let Some(listener) = pre_http {
+                relay_config.http_bind_addr =
+                    listener.local_addr().unwrap_or(relay_config.http_bind_addr);
+                relay_config.http_listener = Some(listener);
+            } else if relay_config.http_listener.is_none() {
+                relay_config.http_listener =
+                    Some(prebind_tcp_listener(relay_config.http_bind_addr, backlog)?);
+            }
+            if let Some(ref mut tls) = relay_config.tls {
+                if let Some(listener) = pre_https {
+                    tls.https_bind_addr = listener.local_addr().unwrap_or(tls.https_bind_addr);
+                    tls.https_listener = Some(listener);
+                } else if tls.https_listener.is_none() {
+                    tls.https_listener = Some(prebind_tcp_listener(tls.https_bind_addr, backlog)?);
+                }
+            }
+        }
+        let prebound_quic_socket = match quic_cfg_opt.as_mut() {
+            Some(quic_config) => {
+                if let Some(socket) = pre_quic {
+                    quic_config.bind_addr = socket.local_addr().unwrap_or(quic_config.bind_addr);
+                    Some(socket)
+                } else {
+                    Some(prebind_quic_udp_socket(quic_config.bind_addr)?)
+                }
+            }
+            None => None,
+        };
+
+        let udp_bound = if let Some(prebound) = pre_udp {
+            Some(
+                udp::UdpRelayBound::from_prebound(prebound)
+                    .map_err(|err| e!(SpawnError::UdpRelay, err))?,
+            )
+        } else if let Some(udp_config) = config.udp_relay {
+            let mut prebound = udp::PreboundUdpRelay::bind_sockets(udp_config)
+                .map_err(|err| e!(SpawnError::UdpRelay, err))?;
+            prebound
+                .attach_ebpf(true, false)
+                .map_err(|err| e!(SpawnError::UdpRelay, err))?;
+            Some(
+                udp::UdpRelayBound::from_prebound(prebound)
+                    .map_err(|err| e!(SpawnError::UdpRelay, err))?,
+            )
+        } else {
+            None
+        };
+        let udp_addrs = udp_bound
+            .as_ref()
+            .map(|b| b.local_addrs().to_vec())
+            .unwrap_or_default();
+
+        let (relay_server, http_addr, tls_config, udp_key_cache) = match relay_cfg_opt {
             Some(mut relay_config) => {
                 debug!("Starting Relay server");
                 let mut headers = HeaderMap::new();
@@ -836,6 +1008,9 @@ impl Server {
                     .request_handler(Method::GET, "/healthz", Box::new(healthz_handler));
                 if let Some(cfg) = relay_config.limits.client_rx {
                     builder = builder.client_rx_ratelimit(cfg);
+                }
+                if let Some(ref bound) = udp_bound {
+                    builder = builder.udp_relay(bound.sender());
                 }
                 let (http_addr, tls_config) = match relay_config.tls {
                     Some(tls_config) => {
@@ -926,9 +1101,14 @@ impl Server {
                     }
                 };
                 let relay_server = builder.spawn()?;
-                (Some(relay_server), http_addr, tls_config)
+                (
+                    Some(relay_server),
+                    http_addr,
+                    tls_config,
+                    KeyCache::new(key_cache_capacity),
+                )
             }
-            None => (None, None, None),
+            None => (None, None, None, KeyCache::new(DEFAULT_KEY_CACHE_CAPACITY)),
         };
         // If http_addr is Some then relay_server is serving HTTPS.  If http_addr is None
         // relay_server is serving HTTP, including the /generate_204 service.
@@ -936,7 +1116,17 @@ impl Server {
         let relay_handle = relay_server.as_ref().map(|srv| srv.handle());
         let relay_service = relay_server.as_ref().map(|srv| srv.service().clone());
 
-        let quic_server = match config.quic {
+        let udp_server = match (udp_bound, relay_server.as_ref()) {
+            (Some(bound), Some(relay)) => Some(bound.spawn(
+                relay.service().clients().clone(),
+                udp_key_cache,
+                metrics.server.clone(),
+            )),
+            _ => None,
+        };
+        let udp_handle = udp_server.as_ref().map(udp::UdpRelayServer::handle);
+
+        let quic_server = match quic_cfg_opt {
             Some(quic_config) => {
                 debug!("Starting QUIC server {}", quic_config.bind_addr);
                 let server_config = quic_config
@@ -946,8 +1136,13 @@ impl Server {
                         e!(SpawnError::QuicSpawn, e!(QuicSpawnError::TlsNotConfigured))
                     })?;
                 Some(
-                    QuicServer::spawn(quic_config.bind_addr, server_config, metrics.server.clone())
-                        .map_err(|err| e!(SpawnError::QuicSpawn, err))?,
+                    QuicServer::spawn(
+                        quic_config.bind_addr,
+                        prebound_quic_socket,
+                        server_config,
+                        metrics.server.clone(),
+                    )
+                    .map_err(|err| e!(SpawnError::QuicSpawn, err))?,
                 )
             }
             None => None,
@@ -955,15 +1150,22 @@ impl Server {
         let quic_addr = quic_server.as_ref().map(|srv| srv.bind_addr());
         let quic_handle = quic_server.as_ref().map(|srv| srv.handle());
 
-        let task = tokio::spawn(relay_supervisor(tasks, relay_server, quic_server));
+        let task = tokio::spawn(relay_supervisor(
+            tasks,
+            relay_server,
+            quic_server,
+            udp_server,
+        ));
 
         Ok(Self {
             http_addr: http_addr.or(relay_addr),
             https_addr: http_addr.and(relay_addr),
             quic_addr,
+            udp_addrs,
             relay_handle,
             relay_service,
             quic_handle,
+            udp_handle,
             supervisor: AbortOnDropHandle::new(task),
             metrics,
             metrics_server,
@@ -974,8 +1176,11 @@ impl Server {
     ///
     /// Returns once all server tasks have stopped.
     pub async fn shutdown(self) -> Result<(), SupervisorError> {
-        // Only the Relay server and QUIC server need shutting down, the supervisor will abort the tasks in
-        // the JoinSet when the server terminates.
+        // Only the Relay server, UDP relay workers, and QUIC server need shutting down, the
+        // supervisor will abort the tasks in the JoinSet when the server terminates.
+        if let Some(handle) = self.udp_handle {
+            handle.shutdown();
+        }
         if let Some(handle) = self.relay_handle {
             handle.shutdown();
         }
@@ -1012,6 +1217,27 @@ impl Server {
     /// The socket address the QUIC server is listening on.
     pub fn quic_addr(&self) -> Option<SocketAddr> {
         self.quic_addr
+    }
+
+    /// The socket addresses the `iroh-relay-v4` UDP data plane is bound to.
+    pub fn udp_addrs(&self) -> &[SocketAddr] {
+        &self.udp_addrs
+    }
+
+    /// Enables or bypasses the Linux eBPF kernel fastpath at runtime (`CONFIG_MAP`).
+    ///
+    /// Returns `false` if the eBPF fastpath was not attached on this server.
+    pub fn set_ebpf_fastpath_enabled(&self, enabled: bool) -> bool {
+        self.udp_handle
+            .as_ref()
+            .is_some_and(|h| h.set_ebpf_fastpath_enabled(enabled))
+    }
+
+    /// Returns `true` if the Linux eBPF kernel fastpath is attached and active (not bypassed).
+    pub fn is_ebpf_fastpath_enabled(&self) -> bool {
+        self.udp_handle
+            .as_ref()
+            .is_some_and(udp::UdpRelayHandle::is_ebpf_fastpath_enabled)
     }
 
     /// Get the server's https [`RelayUrl`].
@@ -1058,6 +1284,7 @@ async fn relay_supervisor(
     mut tasks: JoinSet<Result<(), SupervisorError>>,
     mut relay_http_server: Option<http_server::Server>,
     mut quic_server: Option<QuicServer>,
+    mut udp_server: Option<udp::UdpRelayServer>,
 ) -> Result<(), SupervisorError> {
     let quic_enabled = quic_server.is_some();
     let mut quic_fut = match quic_server {
@@ -1069,11 +1296,17 @@ async fn relay_supervisor(
         Some(ref mut server) => n0_future::Either::Left(server.task_handle()),
         None => n0_future::Either::Right(n0_future::future::pending()),
     };
+    let udp_enabled = udp_server.is_some();
+    let mut udp_fut = match udp_server {
+        Some(ref mut server) => n0_future::Either::Left(server.task_handle()),
+        None => n0_future::Either::Right(n0_future::future::pending()),
+    };
     let res = tokio::select! {
         biased;
         Some(ret) = tasks.join_next() => ret,
         ret = &mut quic_fut, if quic_enabled => ret.map(Ok),
         ret = &mut relay_fut, if relay_enabled => ret.map(Ok),
+        ret = &mut udp_fut, if udp_enabled => ret.map(Ok),
         else => Ok(Err(e!(SupervisorError::NoRelayServicesEnabled))),
     };
     let ret = match res {
@@ -1094,6 +1327,10 @@ async fn relay_supervisor(
             Err(e!(SupervisorError::TaskCancelled))
         }
     };
+
+    if let Some(server) = udp_server {
+        server.shutdown();
+    }
 
     // Ensure the HTTP server terminated, there is no harm in calling this after it is
     // already shut down.
@@ -1340,6 +1577,7 @@ mod tests {
         Server::spawn(ServerConfig {
             relay: Some(relay),
             quic: None,
+            udp_relay: None,
             metrics_addr: None,
         })
         .await
@@ -1403,6 +1641,7 @@ mod tests {
         let res = Server::spawn(ServerConfig {
             relay: Some(relay),
             quic: None,
+            udp_relay: None,
             metrics_addr: Some((Ipv4Addr::LOCALHOST, 1234).into()),
         })
         .await;
@@ -1612,6 +1851,7 @@ mod tests {
         let server = Server::spawn(ServerConfig {
             relay: Some(relay),
             quic: None,
+            udp_relay: None,
             metrics_addr: None,
         })
         .await?;
@@ -1695,6 +1935,7 @@ mod tests {
         let server = Server::spawn(ServerConfig {
             relay: Some(relay),
             quic: None,
+            udp_relay: None,
             metrics_addr: None,
         })
         .await?;

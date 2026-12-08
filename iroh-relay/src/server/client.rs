@@ -24,15 +24,16 @@ use crate::{
     protos::{
         relay::{
             ClientToRelayMsg, Datagrams, PER_CLIENT_SEND_QUEUE_DEPTH, PING_INTERVAL,
-            RelayToClientMsg, Status,
+            RelayToClientMsg, Status, UdpStateReport,
         },
         streams::BytesStreamSink,
     },
     server::{
         ConnectionId, OnDisconnectGuard,
-        clients::Clients,
+        clients::{Clients, WeakClients},
         metrics::Metrics,
         streams::{RecvError as RelayRecvError, RelayedStream, SendError as RelaySendError},
+        udp::UdpTarget,
     },
 };
 
@@ -111,6 +112,15 @@ pub(super) struct Client {
     message_queue: mpsc::Sender<RelayToClientMsg>,
     /// Relay protocol version negotiated for this client.
     protocol_version: ProtocolVersion,
+    /// Optional UDP session IDs allocated for this client connection (`iroh-relay-v4`).
+    ///
+    /// Normally contains one session ID; may hold two temporarily during `RotateCredentials`.
+    udp_session_ids: Arc<std::sync::RwLock<Vec<u32>>>,
+    /// Shared active UDP return target, synchronized with `Clients::udp_sessions`.
+    udp_target: Arc<std::sync::RwLock<Option<UdpTarget>>>,
+    /// Weak reference back to [`Clients`] for immediate cleanup on shutdown.
+    weak_clients: WeakClients,
+    metrics: Arc<Metrics>,
 }
 
 impl Client {
@@ -121,7 +131,13 @@ impl Client {
     /// control once the connection ends.
     ///
     /// Call [`Client::shutdown`] to close the read and write loops before dropping the [`Client`]
-    pub(super) fn new<S>(config: Config<S>, clients: &Clients, metrics: Arc<Metrics>) -> Client
+    pub(super) fn new<S>(
+        config: Config<S>,
+        clients: &Clients,
+        metrics: Arc<Metrics>,
+        udp_session_ids: Arc<std::sync::RwLock<Vec<u32>>>,
+        udp_target: Arc<std::sync::RwLock<Option<UdpTarget>>>,
+    ) -> Client
     where
         S: BytesStreamSink + Send + 'static,
     {
@@ -150,8 +166,9 @@ impl Client {
             client_counter: ClientCounter::default(),
             ping_tracker: PingTracker::default(),
             protocol_version,
+            udp_session_ids: udp_session_ids.clone(),
             rate_limited,
-            metrics,
+            metrics: metrics.clone(),
         };
 
         // start io loop
@@ -170,11 +187,37 @@ impl Client {
             packet_queue: packet_send_queue_s,
             message_queue: message_send_queue_s,
             protocol_version,
+            udp_session_ids,
+            udp_target,
+            weak_clients: clients.downgrade(),
+            metrics,
         }
     }
 
     pub(super) fn connection_id(&self) -> ConnectionId {
         self.connection_id
+    }
+
+    pub(super) fn udp_session_ids(&self) -> Vec<u32> {
+        self.udp_session_ids
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    pub(super) fn udp_session_ids_handle(&self) -> Arc<std::sync::RwLock<Vec<u32>>> {
+        self.udp_session_ids.clone()
+    }
+
+    pub(super) fn udp_target(&self) -> Option<UdpTarget> {
+        *self
+            .udp_target
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub(super) fn control_tx(&self) -> mpsc::Sender<RelayToClientMsg> {
+        self.message_queue.clone()
     }
 
     /// Shutdown the reader and writer loops and closes the connection.
@@ -192,6 +235,11 @@ impl Client {
 
     /// Starts the process of shutdown.
     pub(super) fn start_shutdown(&self) {
+        if let Some(clients) = self.weak_clients.upgrade() {
+            for session_id in self.udp_session_ids() {
+                clients.remove_udp_session(session_id, &self.metrics);
+            }
+        }
         self.done.cancel();
     }
 
@@ -201,6 +249,13 @@ impl Client {
         data: Datagrams,
     ) -> Result<(), TrySendError<Packet>> {
         self.packet_queue.try_send(Packet { src, data })
+    }
+
+    pub(super) fn try_send_msg(
+        &self,
+        msg: RelayToClientMsg,
+    ) -> Result<(), TrySendError<RelayToClientMsg>> {
+        self.message_queue.try_send(msg)
     }
 
     pub(super) fn try_send_peer_gone(
@@ -216,7 +271,9 @@ impl Client {
         status: Status,
     ) -> Result<(), TrySendError<RelayToClientMsg>> {
         let message = match self.protocol_version {
-            ProtocolVersion::V2 | ProtocolVersion::V3 => RelayToClientMsg::Status(status),
+            ProtocolVersion::V2 | ProtocolVersion::V3 | ProtocolVersion::V4 => {
+                RelayToClientMsg::Status(status)
+            }
             ProtocolVersion::V1 => RelayToClientMsg::Health {
                 problem: status.to_string(),
             },
@@ -253,6 +310,8 @@ pub enum HandleFrameError {
     Recv { source: RelayRecvError },
     #[error(transparent)]
     Send { source: WriteFrameError },
+    #[error("Received a frame not allowed in this protocol version")]
+    FrameNotAllowedInVersion {},
 }
 
 /// Error when writing a frame to a client.
@@ -334,6 +393,8 @@ struct Actor<S> {
     ping_tracker: PingTracker,
     /// Relay protocol version negotiated for this client.
     protocol_version: ProtocolVersion,
+    /// Optional UDP session IDs allocated for this client connection.
+    udp_session_ids: Arc<std::sync::RwLock<Vec<u32>>>,
     /// Optional signal counting how often the connection has been rate-limited.
     rate_limited: Option<watch::Receiver<u64>>,
     metrics: Arc<Metrics>,
@@ -533,6 +594,27 @@ where
             ClientToRelayMsg::Pong(data) => {
                 self.ping_tracker.pong_received(data);
             }
+            ClientToRelayMsg::UdpStateReport(report) => {
+                if self.protocol_version < ProtocolVersion::V4 {
+                    return Err(e!(HandleFrameError::FrameNotAllowedInVersion));
+                }
+                trace!(?report, "received UDP state report");
+                match report {
+                    UdpStateReport::DegradedToWs => {
+                        let session_ids = self
+                            .udp_session_ids
+                            .read()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .clone();
+                        for session_id in session_ids {
+                            self.clients.clear_udp_binding(session_id, &self.metrics);
+                        }
+                    }
+                    UdpStateReport::Unknown(tag) => {
+                        debug!(tag, "ignoring unknown UdpStateReport variant");
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -668,6 +750,7 @@ mod tests {
             client_counter: ClientCounter::default(),
             ping_tracker: PingTracker::default(),
             protocol_version: ProtocolVersion::V2,
+            udp_session_ids: Arc::default(),
             rate_limited: None,
             metrics,
         };

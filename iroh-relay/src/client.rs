@@ -40,7 +40,21 @@ pub(crate) mod streams;
 #[cfg(not(wasm_browser))]
 mod tls;
 #[cfg(not(wasm_browser))]
+mod udp;
+#[cfg(not(wasm_browser))]
 mod util;
+
+/// Controls whether the relay client attempts to use the `iroh-relay-v4` UDP data plane.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RelayUdpMode {
+    /// Automatically probe and use UDP when advertised by an `iroh-relay-v4` relay
+    /// (automatically disabled when `proxy_url` is set or under `wasm_browser`).
+    #[default]
+    Auto,
+    /// Stay on WebSocket only and never open a UDP data-plane socket.
+    Disabled,
+}
 
 /// Connection errors.
 ///
@@ -173,6 +187,8 @@ pub struct ClientBuilder {
     auth_token: Option<String>,
     /// Minimum relay protocol version to negotiate.
     min_protocol_version: ProtocolVersion,
+    /// Controls whether the UDP data plane is attempted when `iroh-relay-v4` is negotiated.
+    udp_mode: RelayUdpMode,
     #[cfg(not(wasm_browser))]
     dns_resolver: DnsResolver,
     /// Cache for public keys of remote endpoints.
@@ -197,6 +213,7 @@ impl ClientBuilder {
             key_cache: KeyCache::new(128),
             auth_token: None,
             min_protocol_version: ProtocolVersion::OLDEST,
+            udp_mode: RelayUdpMode::Auto,
         }
     }
 
@@ -274,6 +291,15 @@ impl ClientBuilder {
     /// that do not support v3 (such as iroh-relay older than 1.6.0).
     pub fn min_protocol_version(mut self, version: ProtocolVersion) -> Self {
         self.min_protocol_version = version;
+        self
+    }
+
+    /// Configures whether the client attempts to use the `iroh-relay-v4` UDP data plane.
+    ///
+    /// Defaults to [`RelayUdpMode::Auto`]. Ignored when [`Self::proxy_url`] is set or when
+    /// targeting `wasm_browser`.
+    pub fn udp_mode(mut self, mode: RelayUdpMode) -> Self {
+        self.udp_mode = mode;
         self
     }
 
@@ -370,6 +396,12 @@ impl ClientBuilder {
             .as_ref()
             .local_addr()
             .map_err(|_| e!(ConnectError::NoLocalAddr))?;
+        let peer_addr = stream.as_ref().peer_addr().ok();
+        let effective_udp_mode = if self.proxy_url.is_some() {
+            RelayUdpMode::Disabled
+        } else {
+            self.udp_mode
+        };
 
         let mut builder = tokio_websockets::ClientBuilder::new()
             .uri(dial_url.as_str())
@@ -436,14 +468,19 @@ impl ClientBuilder {
             &self.secret_key,
             protocol_version,
             self.bound_relay_url(protocol_version)?.as_deref(),
+            peer_addr,
+            effective_udp_mode,
+            self.prefer_ipv6(),
         )
         .await?;
+        let udp_control = conn.udp_control();
 
         trace!("connect done");
 
         Ok(Client {
             conn,
             local_addr: Some(local_addr),
+            udp_control,
         })
     }
 
@@ -528,19 +565,59 @@ impl ClientBuilder {
 pub struct Client {
     conn: Conn,
     local_addr: Option<SocketAddr>,
+    #[cfg(not(wasm_browser))]
+    udp_control: Arc<udp::UdpClientControl>,
 }
 
 impl Client {
     /// Splits the client into a sink and a stream.
     pub fn split(self) -> (ClientStream, ClientSink) {
         let (sink, stream) = split(self.conn);
+        #[cfg(not(wasm_browser))]
+        let udp_control = self.udp_control;
         (
             ClientStream {
                 stream,
                 local_addr: self.local_addr,
+                #[cfg(not(wasm_browser))]
+                udp_control: udp_control.clone(),
             },
-            ClientSink { sink },
+            ClientSink {
+                sink,
+                #[cfg(not(wasm_browser))]
+                udp_control,
+            },
         )
+    }
+
+    /// Returns `true` if the `iroh-relay-v4` UDP data plane is currently active.
+    pub fn is_udp_active(&self) -> bool {
+        #[cfg(not(wasm_browser))]
+        {
+            self.udp_control.is_udp_active()
+        }
+        #[cfg(wasm_browser)]
+        {
+            false
+        }
+    }
+
+    /// Requests an immediate two-step UDP rebind (e.g., after a local network change).
+    pub fn trigger_udp_rebind(&self) {
+        #[cfg(not(wasm_browser))]
+        self.udp_control.trigger_rebind();
+    }
+
+    /// Returns the number of oversized datagram segments dropped on the UDP path.
+    pub fn udp_packets_dropped_mtu(&self) -> u64 {
+        #[cfg(not(wasm_browser))]
+        {
+            self.udp_control.dropped_mtu()
+        }
+        #[cfg(wasm_browser)]
+        {
+            0
+        }
     }
 }
 
@@ -585,6 +662,34 @@ impl Sink<ClientToRelayMsg> for Client {
 #[derive(Debug)]
 pub struct ClientSink {
     sink: SplitSink<Conn, ClientToRelayMsg>,
+    #[cfg(not(wasm_browser))]
+    udp_control: Arc<udp::UdpClientControl>,
+}
+
+impl ClientSink {
+    /// Returns `true` if the `iroh-relay-v4` UDP data plane is currently active.
+    pub fn is_udp_active(&self) -> bool {
+        #[cfg(not(wasm_browser))]
+        {
+            self.udp_control.is_udp_active()
+        }
+        #[cfg(wasm_browser)]
+        {
+            false
+        }
+    }
+
+    /// Returns the number of oversized datagram segments dropped on the UDP path.
+    pub fn udp_packets_dropped_mtu(&self) -> u64 {
+        #[cfg(not(wasm_browser))]
+        {
+            self.udp_control.dropped_mtu()
+        }
+        #[cfg(wasm_browser)]
+        {
+            0
+        }
+    }
 }
 
 impl Sink<ClientToRelayMsg> for ClientSink {
@@ -621,12 +726,56 @@ impl Sink<ClientToRelayMsg> for ClientSink {
 pub struct ClientStream {
     stream: SplitStream<Conn>,
     local_addr: Option<SocketAddr>,
+    #[cfg(not(wasm_browser))]
+    udp_control: Arc<udp::UdpClientControl>,
 }
 
 impl ClientStream {
     /// Returns the local address of the client.
     pub fn local_addr(&self) -> Option<SocketAddr> {
         self.local_addr
+    }
+
+    /// Returns `true` if the `iroh-relay-v4` UDP data plane is currently active.
+    pub fn is_udp_active(&self) -> bool {
+        #[cfg(not(wasm_browser))]
+        {
+            self.udp_control.is_udp_active()
+        }
+        #[cfg(wasm_browser)]
+        {
+            false
+        }
+    }
+
+    /// Requests an immediate two-step UDP rebind (e.g., after a local network change).
+    pub fn trigger_udp_rebind(&self) {
+        #[cfg(not(wasm_browser))]
+        self.udp_control.trigger_rebind();
+    }
+
+    /// Returns the number of oversized datagram segments dropped on the UDP path.
+    pub fn udp_packets_dropped_mtu(&self) -> u64 {
+        #[cfg(not(wasm_browser))]
+        {
+            self.udp_control.dropped_mtu()
+        }
+        #[cfg(wasm_browser)]
+        {
+            0
+        }
+    }
+
+    /// Returns `true` if the most recent item yielded by this stream came over the UDP path.
+    pub fn last_recv_via_udp(&self) -> bool {
+        #[cfg(not(wasm_browser))]
+        {
+            self.udp_control.last_recv_via_udp()
+        }
+        #[cfg(wasm_browser)]
+        {
+            false
+        }
     }
 }
 
@@ -660,6 +809,7 @@ mod tests {
         let server = Server::spawn(ServerConfig {
             relay: Some(relay),
             quic: None,
+            udp_relay: None,
             metrics_addr: None,
         })
         .await
@@ -742,17 +892,21 @@ mod tests {
             Server::spawn(ServerConfig {
                 relay: Some(relay),
                 quic: None,
+                udp_relay: None,
                 metrics_addr: None,
             })
         };
+        use ProtocolVersion::V4;
         // (client minimum, server minimum, server has relay URLs, negotiated version)
         for (client_min, server_min, relay_urls, expected) in [
             (V1, V1, false, Some(V2)),
-            (V1, V1, true, Some(V3)),
+            (V1, V1, true, Some(V4)),
             (V1, V2, false, Some(V2)),
-            (V1, V3, true, Some(V3)),
-            (V3, V1, true, Some(V3)),
+            (V1, V3, true, Some(V4)),
+            (V3, V1, true, Some(V4)),
             (V3, V1, false, None),
+            (V4, V1, true, Some(V4)),
+            (V4, V1, false, None),
         ] {
             let case = format!("client {client_min}, server {server_min}, relay URLs {relay_urls}");
             let server = spawn(server_min, relay_urls).await?;

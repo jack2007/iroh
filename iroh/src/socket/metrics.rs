@@ -60,6 +60,8 @@ pub struct Metrics {
     /// connections and not how often the relay reported the problem. Relate it to
     /// [`Self::relay_conns_success`] to see how many connections were affected.
     pub relay_conns_ratelimited: Counter,
+    /// Number of oversized QUIC datagram segments dropped at the strict UDP relay MTU boundary.
+    pub relay_udp_packets_dropped_mtu: Counter,
 
     /*
      * Holepunching metrics

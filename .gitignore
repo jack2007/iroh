@@ -2,3 +2,4 @@
 /logs
 iroh.config.toml
 /.patchbay
+iroh-relay-ebpf/target/

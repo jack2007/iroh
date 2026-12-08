@@ -96,6 +96,7 @@ pub(crate) mod server {
         ///  warning.
         pub(crate) fn spawn(
             bind_addr: SocketAddr,
+            prebound_socket: Option<std::net::UdpSocket>,
             mut server_config: rustls::ServerConfig,
             metrics: Arc<Metrics>,
         ) -> Result<Self, QuicSpawnError> {
@@ -111,8 +112,16 @@ pub(crate) mod server {
                 // enable sending quic address discovery frames
                 .send_observed_address_reports(true);
 
-            let endpoint = noq::Endpoint::server(server_config, bind_addr)
-                .map_err(|err| e!(QuicSpawnError::EndpointServer, err))?;
+            let endpoint = match prebound_socket {
+                Some(socket) => noq::Endpoint::new(
+                    Default::default(),
+                    Some(server_config),
+                    socket,
+                    Arc::new(noq::TokioRuntime),
+                ),
+                None => noq::Endpoint::server(server_config, bind_addr),
+            }
+            .map_err(|err| e!(QuicSpawnError::EndpointServer, err))?;
             let bind_addr = endpoint
                 .local_addr()
                 .map_err(|err| e!(QuicSpawnError::LocalAddr, err))?;
@@ -393,7 +402,7 @@ mod tests {
         // create a server config with self signed certificates
         let (_, server_config) = super::super::server::testing::self_signed_tls_certs_and_config();
         let bind_addr = SocketAddr::new(host.into(), 0);
-        let quic_server = QuicServer::spawn(bind_addr, server_config, Default::default())?;
+        let quic_server = QuicServer::spawn(bind_addr, None, server_config, Default::default())?;
 
         // create a client-side endpoint
         let client_endpoint =
@@ -427,7 +436,7 @@ mod tests {
         let host: Ipv4Addr = "127.0.0.1".parse().unwrap();
         let (_, server_config) = super::super::server::testing::self_signed_tls_certs_and_config();
         let bind_addr = SocketAddr::new(host.into(), 0);
-        let quic_server = QuicServer::spawn(bind_addr, server_config, Default::default())?;
+        let quic_server = QuicServer::spawn(bind_addr, None, server_config, Default::default())?;
 
         let client_endpoint =
             noq::Endpoint::client(SocketAddr::new(host.into(), 0)).std_context("client")?;

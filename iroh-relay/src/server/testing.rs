@@ -94,6 +94,7 @@ pub fn server_config() -> ServerConfig {
     ServerConfig {
         relay: Some(relay_config()),
         quic: Some(quic_config()),
+        udp_relay: None,
         #[cfg(feature = "metrics")]
         metrics_addr: None,
     }

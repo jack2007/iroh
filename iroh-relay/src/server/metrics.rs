@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use iroh_metrics::{Counter, MetricsGroup, MetricsGroupSet};
+use iroh_metrics::{Counter, Gauge, MetricsGroup, MetricsGroupSet};
 
 /// Metrics tracked for the relay server
 #[derive(Debug, Default, MetricsGroup)]
@@ -142,6 +142,140 @@ pub struct Metrics {
     ///
     /// The number is *included* in `http_connections_closed` (not in addition to).
     pub http_connections_errored: Counter,
+
+    /*
+     * Metrics about UDP relay data plane (iroh-relay-v4)
+     */
+    /// Current number of bound active UDP sessions.
+    #[metrics(help = "Current number of bound active UDP sessions.")]
+    pub udp_sessions_active: Gauge,
+
+    /// Number of UDP BindChallenge packets sent.
+    #[metrics(help = "Number of UDP BindChallenge packets sent.")]
+    pub udp_bind_challenges_total: Counter,
+
+    /// Number of UDP BindConfirm packets accepted.
+    #[metrics(help = "Number of UDP BindConfirm packets accepted.")]
+    pub udp_bind_confirms_total: Counter,
+
+    /// Number of rejected UDP bind packets (unknown session, invalid MAC, replay, token/address mismatch).
+    #[metrics(help = "Number of rejected UDP bind packets.")]
+    pub udp_bind_failures_total: Counter,
+
+    /// Number of rejected UDP bind packets due to invalid or missing MAC verification.
+    #[metrics(help = "Number of rejected UDP bind packets caused by invalid MAC.")]
+    pub udp_bind_failures_invalid_mac_total: Counter,
+
+    /// Number of rejected UDP bind requests due to replayed nonces.
+    #[metrics(help = "Number of rejected UDP bind packets caused by nonce replay.")]
+    pub udp_bind_failures_replay_total: Counter,
+
+    /// Number of rejected UDP bind confirmations due to token, expiry, or source address mismatch.
+    #[metrics(help = "Number of rejected UDP bind packets caused by token or address mismatch.")]
+    pub udp_bind_failures_token_mismatch_total: Counter,
+
+    /// Number of rejected UDP bind packets due to an unknown session_id.
+    #[metrics(help = "Number of rejected UDP bind packets caused by unknown session_id.")]
+    pub udp_bind_failures_unknown_session_total: Counter,
+
+    /// Number of valid UDP data packets received by the user-space slow path.
+    #[metrics(help = "Number of valid UDP data packets received.")]
+    pub udp_packets_recv_total: Counter,
+
+    /// Number of UDP data packets transmitted by the user-space slow path.
+    #[metrics(help = "Number of UDP data packets transmitted.")]
+    pub udp_packets_sent_total: Counter,
+
+    /// Number of UDP data payload bytes received by the user-space slow path.
+    #[metrics(help = "Number of UDP data payload bytes received.")]
+    pub udp_bytes_recv_total: Counter,
+
+    /// Number of UDP data payload bytes transmitted by the user-space slow path.
+    #[metrics(help = "Number of UDP data payload bytes transmitted.")]
+    pub udp_bytes_sent_total: Counter,
+
+    /// Number of UDP data packets dropped due to per-client receive rate limiting.
+    #[metrics(help = "Number of UDP data packets dropped by rate limiting.")]
+    pub udp_packets_ratelimited_total: Counter,
+
+    /// Number of UDP-received packets delivered via recipient WebSocket.
+    #[metrics(help = "Number of UDP packets delivered via WebSocket fallback.")]
+    pub udp_to_ws_fallback_packets_total: Counter,
+
+    /// Number of WebSocket-received packets delivered via recipient UDP.
+    #[metrics(help = "Number of WebSocket packets delivered via UDP.")]
+    pub ws_to_udp_packets_total: Counter,
+
+    /// Number of inbound UDP data packets dropped by user space due to unknown session_id.
+    #[metrics(help = "Number of UDP packets dropped due to unknown session_id.")]
+    pub udp_packets_dropped_unknown_session_total: Counter,
+
+    /// Number of UDP packets dropped because payload size exceeded max_udp_payload.
+    #[metrics(help = "Number of UDP packets dropped due to exceeding max_udp_payload.")]
+    pub udp_packets_dropped_oversized_total: Counter,
+
+    /*
+     * Phase 2 Linux eBPF fastpath metrics
+     */
+    /// Whether the Linux eBPF fastpath is currently attached (`1`) or disabled (`0`).
+    #[metrics(help = "Whether the Linux eBPF fastpath is currently attached (1) or inactive (0).")]
+    pub ebpf_fastpath_enabled: Gauge,
+
+    /// Total UDP packets targeting the relay listen port observed by eBPF ingress.
+    #[metrics(help = "Total UDP packets observed on the relay listen port by eBPF ingress.")]
+    pub ebpf_rx_udp_packets_total: Counter,
+
+    /// Number of UDP packets forwarded directly in the Linux kernel eBPF fastpath.
+    #[metrics(help = "Number of UDP packets forwarded by the eBPF kernel fastpath.")]
+    pub ebpf_fastpath_tx_packets_total: Counter,
+
+    /// Number of UDP bytes (L4 header + payload) forwarded by the eBPF kernel fastpath.
+    #[metrics(help = "Number of UDP bytes forwarded by the eBPF kernel fastpath.")]
+    pub ebpf_fastpath_tx_bytes_total: Counter,
+
+    /// Validated UDP control packets passed by eBPF to the user-space slow path.
+    #[metrics(help = "Control packets passed by eBPF to user space.")]
+    pub ebpf_pass_control_total: Counter,
+
+    /// First data packets of a session pair passed by eBPF to record sent_to state.
+    #[metrics(help = "First-packet pair misses passed by eBPF to user space.")]
+    pub ebpf_pass_pair_miss_total: Counter,
+
+    /// Packets with drifted source IP/port passed by eBPF to trigger RebindRequired.
+    #[metrics(help = "Source address mismatch packets passed by eBPF to user space.")]
+    pub ebpf_pass_addr_mismatch_total: Counter,
+
+    /// Packets targeting a non-UDP peer passed by eBPF for WebSocket fallback delivery.
+    #[metrics(help = "Packets targeting non-UDP peers passed by eBPF to user space.")]
+    pub ebpf_pass_peer_not_udp_total: Counter,
+
+    /// Packets for inactive duplicate sessions passed by eBPF to user space.
+    #[metrics(help = "Inactive session packets passed by eBPF to user space.")]
+    pub ebpf_pass_inactive_total: Counter,
+
+    /// Cross-address-family packets passed by eBPF to user space.
+    #[metrics(help = "Cross-family (IPv4<->IPv6) packets passed by eBPF to user space.")]
+    pub ebpf_pass_cross_af_total: Counter,
+
+    /// GSO/GRO-aggregated skbs passed by eBPF to user space.
+    #[metrics(help = "GSO/GRO packets passed by eBPF to user space.")]
+    pub ebpf_pass_gso_total: Counter,
+
+    /// Packets dropped in kernel due to unknown session_id.
+    #[metrics(help = "Packets dropped by eBPF due to unknown session_id.")]
+    pub ebpf_drop_unknown_session_total: Counter,
+
+    /// Packets dropped in kernel by per-session or per-IP control rate limiters.
+    #[metrics(help = "Packets dropped by eBPF rate limiters.")]
+    pub ebpf_drop_ratelimited_total: Counter,
+
+    /// Packets dropped in kernel due to malformed magic, version, or truncated header.
+    #[metrics(help = "Malformed packets dropped by eBPF.")]
+    pub ebpf_drop_malformed_total: Counter,
+
+    /// Packets dropped in kernel because bpf_redirect_neigh returned an error.
+    #[metrics(help = "Packets dropped by eBPF due to redirect_neigh error.")]
+    pub ebpf_drop_redirect_err_total: Counter,
 }
 
 /// All metrics tracked in the relay server.

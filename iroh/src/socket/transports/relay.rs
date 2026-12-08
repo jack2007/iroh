@@ -489,6 +489,7 @@ mod tests {
             dns_resolver: DnsResolver::new(),
             proxy_url: None,
             min_protocol_version: crate::RelayProtocolVersion::OLDEST,
+            relay_udp_mode: crate::RelayUdpMode::Auto,
             ipv6_reported: Arc::new(AtomicBool::new(false)),
             tls_config: CaTlsConfig::insecure_skip_verify()
                 .client_config(default_provider())

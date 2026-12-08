@@ -1,0 +1,68 @@
+name: eBPF Fastpath
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "iroh-relay-ebpf/**"
+      - "iroh-relay-ebpf-common/**"
+      - "iroh-relay/**"
+      - ".github/workflows/ebpf.yml"
+  pull_request:
+    paths:
+      - "iroh-relay-ebpf/**"
+      - "iroh-relay-ebpf-common/**"
+      - "iroh-relay/**"
+      - ".github/workflows/ebpf.yml"
+  workflow_dispatch:
+
+env:
+  RUST_BACKTRACE: 1
+  RUSTFLAGS: -Dwarnings
+
+permissions:
+  contents: read
+
+jobs:
+  ebpf-linux:
+    name: "Linux eBPF Fastpath Tests"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+          components: clippy
+
+      - name: Install eBPF build and netns test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang llvm libbpf-dev pkg-config iproute2 ethtool iputils-ping curl
+
+      - name: Build eBPF ELF and run kernel BPF_PROG_TEST_RUN suite
+        run: |
+          ./iroh-relay-ebpf/build.sh
+          gcc -O2 -Wall -Wextra -Iiroh-relay-ebpf/src iroh-relay-ebpf/tests/test_runner.c -lbpf -o /tmp/iroh-ebpf-test-runner
+          sudo /tmp/iroh-ebpf-test-runner iroh-relay-ebpf/target/iroh-relay-ebpf.o
+          rm -f /tmp/iroh-ebpf-test-runner
+
+      - name: Run Rust unit tests for eBPF common and iroh-relay
+        run: |
+          cargo test -p iroh-relay-ebpf-common
+          cargo test -p iroh-relay --features server,metrics,test-utils,ebpf-fastpath
+
+      - name: Run clippy with eBPF fastpath enabled
+        run: |
+          cargo clippy -p iroh-relay-ebpf-common -p iroh-relay --all-targets --features server,metrics,test-utils,ebpf-fastpath -- -D warnings
+
+      - name: Run Linux netns + veth E2E eBPF tests
+        run: |
+          cargo build -p iroh-relay --features server,metrics,ebpf-fastpath --bin iroh-relay --example udp_relay_echo
+          sudo -E ./iroh-relay-ebpf/tests/netns_e2e.sh

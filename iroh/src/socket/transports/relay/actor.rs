@@ -215,6 +215,7 @@ struct RelayConnectionOptions {
     dns_resolver: DnsResolver,
     proxy_url: Option<Url>,
     min_protocol_version: crate::RelayProtocolVersion,
+    relay_udp_mode: crate::RelayUdpMode,
     prefer_ipv6: Arc<AtomicBool>,
     tls_config: rustls::ClientConfig,
     auth_token: Option<String>,
@@ -305,6 +306,7 @@ impl ActiveRelayActor {
             dns_resolver,
             proxy_url,
             min_protocol_version,
+            relay_udp_mode,
             prefer_ipv6,
             tls_config,
             auth_token,
@@ -318,6 +320,7 @@ impl ActiveRelayActor {
         )
         .tls_client_config(tls_config)
         .min_protocol_version(min_protocol_version)
+        .udp_mode(relay_udp_mode)
         .address_family_selector(move || prefer_ipv6.load(Ordering::Relaxed));
         if let Some(proxy_url) = proxy_url {
             builder = builder.proxy_url(proxy_url);
@@ -614,6 +617,7 @@ impl ActiveRelayActor {
         // The first ping will be sent immediately.
         let mut ping_interval = time::interval(PING_INTERVAL);
         ping_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut last_udp_dropped_mtu = 0u64;
 
         let res = loop {
             if let Some(data) = state.pong_pending.take() {
@@ -667,6 +671,7 @@ impl ActiveRelayActor {
                         ActiveRelayMessage::CheckConnection { local_ips } => {
                             match client_stream.local_addr() {
                                 Some(addr) if local_ips.contains(&addr.ip()) => {
+                                    client_stream.trigger_udp_rebind();
                                     let data = state.ping_tracker.new_ping();
                                     let fut = client_sink.send(ClientToRelayMsg::Ping(data));
                                     self.run_sending(fut, &mut state, &mut client_stream).await?;
@@ -710,6 +715,13 @@ impl ActiveRelayActor {
                     let mut packet_stream = n0_future::stream::iter(packet_iter);
                     let fut = client_sink.send_all(&mut packet_stream);
                     self.run_sending(fut, &mut state, &mut client_stream).await?;
+                    let cur_dropped_mtu = client_stream.udp_packets_dropped_mtu();
+                    if cur_dropped_mtu > last_udp_dropped_mtu {
+                        self.metrics
+                            .relay_udp_packets_dropped_mtu
+                            .inc_by(cur_dropped_mtu - last_udp_dropped_mtu);
+                        last_udp_dropped_mtu = cur_dropped_mtu;
+                    }
                 }
                 msg = client_stream.next() => {
                     let Some(msg) = msg else {
@@ -717,9 +729,13 @@ impl ActiveRelayActor {
                     };
                     match msg {
                         Ok(msg) => {
+                            let via_udp = client_stream.last_recv_via_udp();
                             self.handle_relay_msg(msg, &mut state);
-                            // reset the ping timer, we have just received a message
-                            ping_interval.reset();
+                            // Only reset the WS keepalive ping timer when a frame actually arrived
+                            // over WebSocket; continuous UDP data must not mask WS half-open failures.
+                            if !via_udp {
+                                ping_interval.reset();
+                            }
                         },
                         Err(err) => break Err(e!(RunError::ClientStreamRead, err)),
                     }
@@ -730,6 +746,13 @@ impl ActiveRelayActor {
                 }
             }
         };
+
+        let cur_dropped_mtu = client_stream.udp_packets_dropped_mtu();
+        if cur_dropped_mtu > last_udp_dropped_mtu {
+            self.metrics
+                .relay_udp_packets_dropped_mtu
+                .inc_by(cur_dropped_mtu - last_udp_dropped_mtu);
+        }
 
         if res.is_ok() {
             self.run_closing(client_sink.close()).await;
@@ -824,6 +847,9 @@ impl ActiveRelayActor {
             },
             RelayToClientMsg::Restarting { .. } => {
                 trace!("Ignoring {msg:?}")
+            }
+            RelayToClientMsg::UdpSessionConfig(_) | RelayToClientMsg::UdpSessionControl(_) => {
+                trace!("Ignoring unhandled UDP control frame: {msg:?}");
             }
             // Deprecated variants, kept for backwards compatibility with older relay protocol versions.
             RelayToClientMsg::Health { problem } => {
@@ -993,6 +1019,8 @@ pub(crate) struct Config {
     pub proxy_url: Option<Url>,
     /// Minimum relay protocol version allowed during negotiation for all relay connections.
     pub min_protocol_version: crate::RelayProtocolVersion,
+    /// Whether relay connections attempt to upgrade to the `iroh-relay-v4` raw UDP data plane.
+    pub relay_udp_mode: crate::RelayUdpMode,
     /// If the last net_report report, reports IPv6 to be available.
     pub ipv6_reported: Arc<AtomicBool>,
     pub tls_config: rustls::ClientConfig,
@@ -1416,6 +1444,7 @@ impl RelayActor {
             dns_resolver: self.config.dns_resolver.clone(),
             proxy_url: self.config.proxy_url.clone(),
             min_protocol_version: self.config.min_protocol_version,
+            relay_udp_mode: self.config.relay_udp_mode,
             prefer_ipv6: self.config.ipv6_reported.clone(),
             tls_config: self.config.tls_config.clone(),
             auth_token,
@@ -1609,6 +1638,7 @@ mod tests {
             dns_resolver: DnsResolver::new(),
             proxy_url: None,
             min_protocol_version: crate::RelayProtocolVersion::OLDEST,
+            relay_udp_mode: crate::RelayUdpMode::Auto,
             ipv6_reported: Arc::new(AtomicBool::new(false)),
             tls_config: CaTlsConfig::insecure_skip_verify()
                 .client_config(default_provider())
@@ -1644,6 +1674,7 @@ mod tests {
             metrics: Default::default(),
             relay_map: RelayMap::empty(),
             min_protocol_version: crate::RelayProtocolVersion::OLDEST,
+            relay_udp_mode: crate::RelayUdpMode::Auto,
         };
         let mut actor =
             RelayActor::new(config, relay_datagram_recv_queue, CancellationToken::new());
@@ -1702,6 +1733,7 @@ mod tests {
                 dns_resolver: DnsResolver::new(),
                 proxy_url: None,
                 min_protocol_version: crate::RelayProtocolVersion::OLDEST,
+                relay_udp_mode: crate::RelayUdpMode::Auto,
                 prefer_ipv6: Arc::new(AtomicBool::new(true)),
                 tls_config: CaTlsConfig::insecure_skip_verify()
                     .client_config(default_provider())
@@ -1829,6 +1861,7 @@ mod tests {
             dns_resolver: DnsResolver::new(),
             proxy_url: None,
             min_protocol_version: crate::RelayProtocolVersion::OLDEST,
+            relay_udp_mode: crate::RelayUdpMode::Auto,
             ipv6_reported: Arc::new(AtomicBool::new(false)),
             tls_config: CaTlsConfig::insecure_skip_verify()
                 .client_config(default_provider())
@@ -2278,6 +2311,7 @@ mod tests {
                 dns_resolver: DnsResolver::new(),
                 proxy_url: None,
                 min_protocol_version: crate::RelayProtocolVersion::OLDEST,
+                relay_udp_mode: crate::RelayUdpMode::Auto,
                 prefer_ipv6: Arc::new(AtomicBool::new(true)),
                 tls_config: CaTlsConfig::insecure_skip_verify()
                     .client_config(default_provider())

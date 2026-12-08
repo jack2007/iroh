@@ -1,0 +1,10 @@
+[package]
+name = "iroh-relay-ebpf-common"
+version = "1.6.0"
+edition = "2024"
+description = "Shared no_std eBPF ABI definitions for iroh-relay"
+license = "MIT OR Apache-2.0"
+rust-version = "1.91"
+
+[lints]
+workspace = true

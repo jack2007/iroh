@@ -16,11 +16,14 @@ use iroh_base::{EndpointId, RelayUrl};
 use iroh_relay::{
     defaults::{
         DEFAULT_HTTP_PORT, DEFAULT_HTTPS_PORT, DEFAULT_METRICS_PORT, DEFAULT_RELAY_QUIC_PORT,
+        DEFAULT_RELAY_UDP_PORT,
     },
     http::ProtocolVersion,
+    protos::{relay::UdpEndpointHint, udp::DEFAULT_MAX_UDP_PAYLOAD},
     server::{
         self as relay, Access, AccessControl, AcmeConfig, ClientRateLimit, ClientRequest,
-        DEFAULT_CERT_RELOAD_INTERVAL, QuicConfig, reloading_resolver,
+        DEFAULT_CERT_RELOAD_INTERVAL, EbpfFastpathConfig, QuicConfig, UdpRelayConfig,
+        reloading_resolver,
     },
     tls::CaTlsConfig,
 };
@@ -174,6 +177,49 @@ struct Config {
     /// `relay_urls` to be configured.
     #[serde(default, with = "protocol_version_serde")]
     min_protocol_version: Option<ProtocolVersion>,
+    /// Optional `iroh-relay-v4` UDP data-plane configuration.
+    udp_relay: Option<UdpRelayTomlConfig>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct UdpRelayTomlConfig {
+    /// Local UDP socket addresses to bind (defaults to `[<http_bind_ip>:3341]`).
+    bind_addrs: Option<Vec<SocketAddr>>,
+    /// Explicit UDP socket addresses advertised to clients.
+    advertised_addrs: Option<Vec<SocketAddr>>,
+    /// Explicitly advertise that UDP terminates on the same host IP as WebSocket on this port.
+    advertised_same_host_port: Option<u16>,
+    /// Maximum inner QUIC payload allowed over UDP (excluding the 40-byte relay header).
+    max_udp_payload: Option<u16>,
+    /// Client UDP NAT keepalive interval in milliseconds.
+    keepalive_interval_ms: Option<u32>,
+    /// Server-side UDP binding inactivity TTL in milliseconds.
+    session_ttl_ms: Option<u32>,
+    /// Number of `SO_REUSEPORT` worker tasks per bind address.
+    worker_threads: Option<usize>,
+    /// Optional Linux kernel eBPF fastpath configuration (Phase 2).
+    ebpf: Option<EbpfTomlConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct EbpfTomlConfig {
+    /// Path to the compiled eBPF ELF program.
+    elf_path: PathBuf,
+    /// Network interfaces to attach the fastpath hook to.
+    interfaces: Vec<String>,
+    /// Refuse to start instead of falling back to user-space UDP when eBPF fails to attach.
+    #[serde(default)]
+    strict: bool,
+    /// Allow falling back to legacy `clsact` TC filters on Linux 5.10..6.5.
+    #[serde(default)]
+    allow_legacy_tc: bool,
+    /// Drop all Linux capabilities after loading and attaching the eBPF fastpath program.
+    #[serde(default = "default_true")]
+    drop_capabilities: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// Serde helper that serializes and deserializes an optional [`ProtocolVersion`] as its
@@ -474,6 +520,7 @@ impl Default for Config {
             access: AccessConfig::Everyone,
             relay_urls: None,
             min_protocol_version: None,
+            udp_relay: None,
         }
     }
 }
@@ -649,7 +696,7 @@ struct RateLimitConfig {
 }
 
 impl Config {
-    async fn load(opts: &Cli) -> Result<Self> {
+    fn load_sync(opts: &Cli) -> Result<Self> {
         let config_path = if let Some(config_path) = &opts.config_path {
             config_path
         } else {
@@ -657,7 +704,7 @@ impl Config {
         };
 
         if config_path.exists() {
-            Self::read_from_file(&config_path).await
+            Self::read_from_file_sync(config_path)
         } else {
             Ok(Config::default())
         }
@@ -667,19 +714,16 @@ impl Config {
         toml::from_str(config).std_context("config must be valid toml")
     }
 
-    async fn read_from_file(path: impl AsRef<Path>) -> Result<Self> {
+    fn read_from_file_sync(path: impl AsRef<Path>) -> Result<Self> {
         if !path.as_ref().is_file() {
             bail_any!("config-path must be a file");
         }
-        let config_ser = tokio::fs::read_to_string(&path)
-            .await
-            .std_context("unable to read config")?;
+        let config_ser = std::fs::read_to_string(&path).std_context("unable to read config")?;
         Self::from_str(&config_ser)
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     tracing_subscriber::registry()
         .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
         .with(EnvFilter::from_default_env())
@@ -696,7 +740,7 @@ async fn main() -> Result<()> {
         .expect("failed to set default crypto provider");
 
     let cli = Cli::parse();
-    let mut cfg = Config::load(&cli).await?;
+    let mut cfg = Config::load_sync(&cli)?;
     if cfg.enable_quic_addr_discovery && cfg.tls.is_none() {
         bail_any!("TLS must be configured in order to spawn a QUIC endpoint");
     }
@@ -712,19 +756,73 @@ async fn main() -> Result<()> {
     if cfg.tls.is_none() && cfg.enable_quic_addr_discovery {
         bail_any!("If QUIC address discovery is enabled, TLS must also be configured");
     };
-    let relay_config = build_relay_config(cfg).await?;
-    debug!("{relay_config:#?}");
 
-    let mut relay = relay::Server::spawn(relay_config).await?;
+    // Single-threaded initialization BEFORE constructing the multi-thread Tokio runtime:
+    // bind all HTTP/HTTPS/QUIC/UDP sockets, attach eBPF fastpath hooks, and drop Linux
+    // capabilities while Threads == 1 so no worker thread ever retains capabilities.
+    let http_prebind_addr = cfg.enable_relay.then(|| cfg.http_bind_addr());
+    let https_prebind_addr = cfg
+        .enable_relay
+        .then(|| {
+            cfg.tls
+                .as_ref()
+                .filter(|t| !t.dangerous_http_only)
+                .map(|t| t.https_bind_addr(&cfg))
+        })
+        .flatten();
+    let quic_prebind_addr = cfg
+        .enable_quic_addr_discovery
+        .then(|| cfg.tls.as_ref().map(|t| t.quic_bind_addr(&cfg)))
+        .flatten();
+    let udp_prebind_cfg = build_udp_relay_config(&cfg)?;
+    let prebound = relay::PreboundRelayEnv::bind_and_attach_single_thread(
+        http_prebind_addr,
+        https_prebind_addr,
+        cfg.listen_backlog,
+        quic_prebind_addr,
+        udp_prebind_cfg,
+    )?;
 
-    tokio::select! {
-        biased;
-        _ = tokio::signal::ctrl_c() => (),
-        _ = relay.join() => (),
-    }
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .std_context("failed to build Tokio runtime")?;
 
-    relay.shutdown().await?;
-    Ok(())
+    rt.block_on(async move {
+        let relay_config = build_relay_config(cfg).await?;
+        debug!("{relay_config:#?}");
+
+        let mut relay = relay::Server::spawn_prebound(relay_config, prebound).await?;
+
+        #[cfg(unix)]
+        let mut sigusr1 =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined1())
+                .std_context("failed to install SIGUSR1 handler")?;
+
+        loop {
+            #[cfg(unix)]
+            tokio::select! {
+                biased;
+                _ = tokio::signal::ctrl_c() => break,
+                _ = sigusr1.recv() => {
+                    let next = !relay.is_ebpf_fastpath_enabled();
+                    if relay.set_ebpf_fastpath_enabled(next) {
+                        warn!(enabled = next, "SIGUSR1: toggled eBPF fastpath");
+                    }
+                }
+                _ = relay.join() => break,
+            }
+            #[cfg(not(unix))]
+            tokio::select! {
+                biased;
+                _ = tokio::signal::ctrl_c() => break,
+                _ = relay.join() => break,
+            }
+        }
+
+        relay.shutdown().await?;
+        Ok(())
+    })
 }
 
 async fn load_cert_config(tls: &TlsConfig) -> Result<relay::CertConfig> {
@@ -798,6 +896,98 @@ async fn load_cert_config(tls: &TlsConfig) -> Result<relay::CertConfig> {
         }
     };
     Ok(cert_config)
+}
+
+fn build_udp_relay_config(cfg: &Config) -> Result<Option<UdpRelayConfig>> {
+    let Some(ref udp_cfg) = cfg.udp_relay else {
+        return Ok(None);
+    };
+    ensure_any!(
+        cfg.enable_relay,
+        "udp_relay cannot be enabled when enable_relay = false"
+    );
+    let advertised_endpoint = match (
+        &udp_cfg.advertised_addrs,
+        udp_cfg.advertised_same_host_port,
+    ) {
+        (Some(addrs), None) => {
+            ensure_any!(
+                !addrs.is_empty(),
+                "udp_relay.advertised_addrs must not be empty"
+            );
+            UdpEndpointHint::Explicit(addrs.clone())
+        }
+        (None, Some(port)) => {
+            ensure_any!(
+                port > 0,
+                "udp_relay.advertised_same_host_port must be non-zero"
+            );
+            UdpEndpointHint::SameHostPort(port)
+        }
+        (Some(_), Some(_)) => {
+            bail_any!(
+                "udp_relay.advertised_addrs and udp_relay.advertised_same_host_port are mutually exclusive"
+            );
+        }
+        (None, None) => {
+            bail_any!(
+                "udp_relay requires either advertised_addrs or advertised_same_host_port"
+            );
+        }
+    };
+
+    let bind_addrs = udp_cfg.bind_addrs.clone().unwrap_or_else(|| {
+        vec![SocketAddr::new(
+            cfg.http_bind_addr().ip(),
+            DEFAULT_RELAY_UDP_PORT,
+        )]
+    });
+    ensure_any!(
+        !bind_addrs.is_empty(),
+        "udp_relay.bind_addrs must not be empty"
+    );
+
+    let max_udp_payload = udp_cfg.max_udp_payload.unwrap_or(DEFAULT_MAX_UDP_PAYLOAD);
+    ensure_any!(
+        (512..=65_000).contains(&max_udp_payload),
+        "udp_relay.max_udp_payload must be between 512 and 65000"
+    );
+
+    let keepalive_interval_ms = udp_cfg.keepalive_interval_ms.unwrap_or(15_000);
+    ensure_any!(
+        keepalive_interval_ms > 0,
+        "udp_relay.keepalive_interval_ms must be greater than 0"
+    );
+    let session_ttl_ms = udp_cfg.session_ttl_ms.unwrap_or(45_000);
+    ensure_any!(
+        session_ttl_ms > keepalive_interval_ms,
+        "udp_relay.session_ttl_ms must be greater than keepalive_interval_ms"
+    );
+
+    let worker_threads = udp_cfg.worker_threads.unwrap_or_else(|| {
+        std::thread::available_parallelism().map_or(1, |n| n.get().min(4))
+    });
+    ensure_any!(
+        worker_threads >= 1,
+        "udp_relay.worker_threads must be at least 1"
+    );
+
+    let ebpf = udp_cfg.ebpf.as_ref().map(|ebpf_cfg| {
+        let mut out =
+            EbpfFastpathConfig::new(ebpf_cfg.elf_path.clone(), ebpf_cfg.interfaces.clone());
+        out.strict = ebpf_cfg.strict;
+        out.allow_legacy_tc = ebpf_cfg.allow_legacy_tc;
+        out.drop_capabilities = ebpf_cfg.drop_capabilities;
+        out
+    });
+
+    let mut out = UdpRelayConfig::new(bind_addrs, advertised_endpoint);
+    out.max_udp_payload = max_udp_payload;
+    out.keepalive_interval = std::time::Duration::from_millis(keepalive_interval_ms.into());
+    out.session_ttl = std::time::Duration::from_millis(session_ttl_ms.into());
+    out.worker_threads = worker_threads;
+    out.ebpf = ebpf;
+    Ok(Some(out))
 }
 
 /// Convert the TOML-loaded config to the [`relay::RelayConfig`] format.
@@ -896,9 +1086,19 @@ async fn build_relay_config(cfg: Config) -> Result<relay::ServerConfig> {
         None
     };
 
+    if relay_config
+        .as_ref()
+        .is_some_and(|r| r.relay_urls.is_none())
+        && cfg.udp_relay.is_some()
+    {
+        warn!("udp_relay is configured without relay_urls; iroh-relay-v4 will not be offered");
+    }
+    let udp_relay_config = build_udp_relay_config(&cfg)?;
+
     let mut server_config = relay::ServerConfig::default();
     server_config.relay = relay_config;
     server_config.quic = quic_config;
+    server_config.udp_relay = udp_relay_config;
     #[cfg(feature = "metrics")]
     {
         server_config.metrics_addr = cfg.enable_metrics.then_some(cfg.metrics_bind_addr());
@@ -964,9 +1164,19 @@ mod tests {
             ["https://relay.example.com/"]
         );
 
+        let config = r#"
+            min_protocol_version = "iroh-relay-v4"
+            relay_urls = ["wss://Relay.Example.com.:443"]
+        "#;
+        let relay = build_relay_config(Config::from_str(config)?)
+            .await?
+            .relay
+            .expect("relay config");
+        assert_eq!(relay.min_protocol_version, ProtocolVersion::V4);
+
         // Invalid values are rejected during deserialization, before `build_relay_config`.
         for invalid in [
-            r#"min_protocol_version = "iroh-relay-v4""#,
+            r#"min_protocol_version = "iroh-relay-v99""#,
             "relay_urls = []",
             r#"relay_urls = ["relay.example.com"]"#,
             r#"relay_urls = ["foo://relay.example.com"]"#,
@@ -974,9 +1184,11 @@ mod tests {
             assert!(Config::from_str(invalid).is_err(), "{invalid}");
         }
 
-        // v3 can't be offered without relay URLs.
-        let config = Config::from_str(r#"min_protocol_version = "iroh-relay-v3""#)?;
-        assert!(build_relay_config(config).await.is_err());
+        // v3 and v4 can't be offered without relay URLs.
+        for ver in ["iroh-relay-v3", "iroh-relay-v4"] {
+            let config = Config::from_str(&format!(r#"min_protocol_version = "{ver}""#))?;
+            assert!(build_relay_config(config).await.is_err());
+        }
         Ok(())
     }
 
@@ -1152,6 +1364,67 @@ mod tests {
         let config = Config::from_str(config)?;
         let relay_config = build_relay_config(config).await?;
         assert!(relay_config.relay.is_some());
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_udp_relay_toml_config() -> Result {
+        let config = r#"
+            relay_urls = ["https://relay.example.com/"]
+            [udp_relay]
+            bind_addrs = ["0.0.0.0:3341", "[::]:3341"]
+            advertised_addrs = ["203.0.113.1:3341"]
+            max_udp_payload = 1350
+            keepalive_interval_ms = 12000
+            session_ttl_ms = 40000
+            worker_threads = 2
+
+            [udp_relay.ebpf]
+            elf_path = "/usr/lib/iroh-relay/fastpath.o"
+            interfaces = ["eth0"]
+            strict = false
+            allow_legacy_tc = true
+        "#;
+        let parsed = Config::from_str(config)?;
+        let server_cfg = build_relay_config(parsed).await?;
+        let udp = server_cfg.udp_relay.expect("udp_relay config");
+        assert_eq!(udp.bind_addrs.len(), 2);
+        assert_eq!(
+            udp.advertised_endpoint,
+            UdpEndpointHint::Explicit(vec!["203.0.113.1:3341".parse().unwrap()])
+        );
+        assert_eq!(udp.max_udp_payload, 1350);
+        assert_eq!(udp.keepalive_interval, std::time::Duration::from_secs(12));
+        assert_eq!(udp.session_ttl, std::time::Duration::from_secs(40));
+        assert_eq!(udp.worker_threads, 2);
+        let ebpf = udp.ebpf.expect("ebpf config");
+        assert_eq!(ebpf.interfaces, vec!["eth0"]);
+        assert!(!ebpf.strict);
+        assert!(ebpf.allow_legacy_tc);
+
+        let same_host = r#"
+            relay_urls = ["https://relay.example.com/"]
+            [udp_relay]
+            advertised_same_host_port = 3341
+        "#;
+        let server_cfg = build_relay_config(Config::from_str(same_host)?).await?;
+        let udp = server_cfg.udp_relay.expect("udp_relay same host config");
+        assert_eq!(udp.advertised_endpoint, UdpEndpointHint::SameHostPort(3341));
+        assert_eq!(udp.max_udp_payload, DEFAULT_MAX_UDP_PAYLOAD);
+
+        for invalid in [
+            "[udp_relay]\nadvertised_addrs = []",
+            "[udp_relay]\nadvertised_same_host_port = 0",
+            "[udp_relay]\nbind_addrs = [\"0.0.0.0:3341\"]",
+            "[udp_relay]\nadvertised_addrs = [\"203.0.113.1:3341\"]\nadvertised_same_host_port = 3341",
+            "[udp_relay]\nadvertised_same_host_port = 3341\nkeepalive_interval_ms = 20000\nsession_ttl_ms = 20000",
+            "[udp_relay]\nadvertised_same_host_port = 3341\nmax_udp_payload = 100",
+            "enable_relay = false\n[udp_relay]\nadvertised_same_host_port = 3341",
+        ] {
+            let parsed = Config::from_str(invalid)?;
+            assert!(build_relay_config(parsed).await.is_err(), "expected error for:\n{invalid}");
+        }
 
         Ok(())
     }

@@ -182,6 +182,9 @@ pub(crate) struct Options {
     /// Minimum relay protocol version allowed during negotiation for all relay connections.
     pub(crate) min_relay_protocol_version: crate::RelayProtocolVersion,
 
+    /// Whether relay connections attempt to upgrade to the `iroh-relay-v4` raw UDP data plane.
+    pub(crate) relay_udp_mode: crate::RelayUdpMode,
+
     /// TLS configuration for HTTPS and non-iroh-QUIC connections.
     pub(crate) tls_config: rustls::ClientConfig,
 
@@ -884,6 +887,7 @@ impl EndpointInner {
             dns_resolver,
             proxy_url,
             min_relay_protocol_version,
+            relay_udp_mode,
             server_config,
             tls_config,
             metrics,
@@ -930,6 +934,7 @@ impl EndpointInner {
             dns_resolver: dns_resolver.clone(),
             proxy_url: proxy_url.clone(),
             min_protocol_version: min_relay_protocol_version,
+            relay_udp_mode,
             ipv6_reported: ipv6_reported.clone(),
             tls_config: tls_config.clone(),
             metrics: metrics.socket.clone(),
@@ -2199,6 +2204,7 @@ mod tests {
             secret_key,
             proxy_url: None,
             min_relay_protocol_version: crate::RelayProtocolVersion::OLDEST,
+            relay_udp_mode: crate::RelayUdpMode::Auto,
             dns_resolver: DnsResolver::new(),
             server_config,
             tls_config: CaTlsConfig::default()
@@ -2619,6 +2625,7 @@ mod tests {
             dns_resolver,
             proxy_url: None,
             min_relay_protocol_version: crate::RelayProtocolVersion::OLDEST,
+            relay_udp_mode: crate::RelayUdpMode::Auto,
             server_config,
             tls_config: CaTlsConfig::default()
                 .client_config(crypto_provider.clone())

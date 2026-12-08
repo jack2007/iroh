@@ -141,6 +141,7 @@ pub struct Builder {
     proxy_url: Option<Url>,
     ca_tls_config: Option<CaTlsConfig>,
     min_relay_protocol_version: crate::RelayProtocolVersion,
+    relay_udp_mode: crate::RelayUdpMode,
     #[cfg(not(wasm_browser))]
     dns_resolver: Option<DnsResolver>,
     transports: Vec<TransportConfig>,
@@ -210,6 +211,7 @@ impl Builder {
             proxy_url: None,
             ca_tls_config: None,
             min_relay_protocol_version: crate::RelayProtocolVersion::OLDEST,
+            relay_udp_mode: crate::RelayUdpMode::default(),
             #[cfg(not(wasm_browser))]
             dns_resolver: None,
             max_tls_tickets: DEFAULT_MAX_TLS_TICKETS,
@@ -276,6 +278,7 @@ impl Builder {
             address_lookup_user_data: self.address_lookup_user_data,
             proxy_url: self.proxy_url,
             min_relay_protocol_version: self.min_relay_protocol_version,
+            relay_udp_mode: self.relay_udp_mode,
             #[cfg(not(wasm_browser))]
             dns_resolver,
             server_config,
@@ -612,6 +615,14 @@ impl Builder {
     /// ```
     pub fn min_relay_protocol_version(mut self, version: crate::RelayProtocolVersion) -> Self {
         self.min_relay_protocol_version = version;
+        self
+    }
+
+    /// Configures whether relay connections attempt to upgrade to the `iroh-relay-v4` raw UDP data plane.
+    ///
+    /// Defaults to [`RelayUdpMode::Auto`].
+    pub fn relay_udp_mode(mut self, mode: crate::RelayUdpMode) -> Self {
+        self.relay_udp_mode = mode;
         self
     }
 

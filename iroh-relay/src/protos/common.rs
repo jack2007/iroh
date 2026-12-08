@@ -62,6 +62,18 @@ pub enum FrameType {
     ///
     /// [`Status`]: super::relay::Status
     Status = 13,
+
+    /// Sent from server to client in `iroh-relay-v4` to advertise UDP data-plane credentials
+    /// and endpoint hints.
+    UdpSessionConfig = 14,
+
+    /// Sent from server to client in `iroh-relay-v4` to control the UDP data plane
+    /// (credential rotation, rebind prompt, suspend/resume).
+    UdpSessionControl = 15,
+
+    /// Sent from client to server in `iroh-relay-v4` to report client-side UDP state
+    /// changes (such as degrading back to WebSocket).
+    UdpStateReport = 16,
 }
 
 #[stack_error(derive, add_meta)]

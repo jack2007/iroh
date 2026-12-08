@@ -6,6 +6,16 @@
 /// The port is "QUIC" typed on a phone keypad.
 pub const DEFAULT_RELAY_QUIC_PORT: u16 = 7842;
 
+/// The default UDP port used by the `iroh-relay-v4` UDP data plane.
+pub const DEFAULT_RELAY_UDP_PORT: u16 = 3341;
+
+/// Default client UDP NAT keepalive interval.
+pub const DEFAULT_UDP_KEEPALIVE_INTERVAL: std::time::Duration =
+    std::time::Duration::from_secs(15);
+
+/// Default server-side UDP binding inactivity TTL.
+pub const DEFAULT_UDP_SESSION_TTL: std::time::Duration = std::time::Duration::from_secs(45);
+
 /// The default HTTP port used by the Relay server.
 pub const DEFAULT_HTTP_PORT: u16 = 80;
 

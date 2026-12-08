@@ -40,6 +40,33 @@ impl<T> WsBytesFramed<T> {
     }
 }
 
+#[cfg(not(wasm_browser))]
+impl<T: AsyncRead + AsyncWrite + Unpin> WsBytesFramed<T> {
+    /// Checks WebSocket sink readiness from the `Stream` half without clobbering `sink_waker`.
+    pub(crate) fn poll_ready_from_stream(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<(), StreamError>> {
+        let this = &mut *self;
+        let waker = register_write(&mut this.stream_waker, this.sink_waker.as_ref(), cx);
+        Pin::new(&mut this.io)
+            .poll_ready(&mut Context::from_waker(&waker))
+            .map_err(AnyError::from_std)
+    }
+
+    /// Flushes WebSocket sink writes from the `Stream` half without clobbering `sink_waker`.
+    pub(crate) fn poll_flush_from_stream(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<(), StreamError>> {
+        let this = &mut *self;
+        let waker = register_write(&mut this.stream_waker, this.sink_waker.as_ref(), cx);
+        Pin::new(&mut this.io)
+            .poll_flush(&mut Context::from_waker(&waker))
+            .map_err(AnyError::from_std)
+    }
+}
+
 /// Records `cx`'s task in `own` and returns the waker for a write poll, which also wakes `other`.
 #[cfg(not(wasm_browser))]
 fn register_write(own: &mut Option<Waker>, other: Option<&Waker>, cx: &Context<'_>) -> Waker {
