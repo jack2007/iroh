@@ -749,6 +749,36 @@ impl ClientToRelayMsg {
     }
 }
 
+/// Fuzzing helper exercising V1-V4 relay frame decoders and roundtrip serialization.
+#[cfg(all(feature = "server", feature = "test-utils"))]
+#[doc(hidden)]
+pub fn fuzz_decode_v4_frames(data: &[u8]) {
+    let cache = KeyCache::new(0);
+    let bytes = Bytes::copy_from_slice(data);
+    for ver in ProtocolVersion::ALL {
+        if let Ok(msg) = RelayToClientMsg::from_bytes(bytes.clone(), &cache, *ver) {
+            let expected_len = msg.encoded_len();
+            let encoded = msg.write_to(BytesMut::with_capacity(expected_len));
+            assert_eq!(encoded.len(), expected_len);
+            if encoded.len() <= MAX_PACKET_SIZE {
+                let redecoded = RelayToClientMsg::from_bytes(encoded.freeze(), &cache, *ver);
+                assert!(redecoded.is_ok());
+            }
+        }
+    }
+    if let Ok(msg) = ClientToRelayMsg::from_bytes(bytes, &cache) {
+        let expected_len = msg.encoded_len();
+        let encoded = msg.to_bytes();
+        assert_eq!(encoded.len(), expected_len);
+        if encoded.len() <= MAX_PACKET_SIZE {
+            let redecoded = ClientToRelayMsg::from_bytes(encoded.freeze(), &cache);
+            assert!(redecoded.is_ok());
+        }
+    }
+    let _ = UdpSessionControl::from_postcard_bytes(data);
+    let _ = UdpStateReport::from_postcard_bytes(data);
+}
+
 #[cfg(test)]
 #[cfg(feature = "server")]
 mod tests {

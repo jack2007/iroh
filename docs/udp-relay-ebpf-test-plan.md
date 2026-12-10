@@ -189,12 +189,43 @@
 | **C1-3 (跨双 `veth` `bpf_redirect_neigh`)** | **通过** | `veth_r1` ↔ `veth_r2` 无 VLAN 跨网卡 `300/300` 零丢包，`delta fastpath_tx = 598`，RTT `p50=0.42 ms` |
 | **C1-4 & C1-5 (802.1Q VLAN)** | **通过** | 挂载父口 `veth_r1` 时，VLAN 100 (`veth_r1.100`) 由内核拆 tag 后在 `IP_PKTINFO` 上报子接口 `ifindex != skb->ifindex(veth_r1)`，因此**同父口 VLAN 子接口（200/200）及跨口 VLAN→无VLAN（100/100）**均安全触发回退保护并零丢包互通（其中无 VLAN→VLAN 回程 `99` 包走快路径）；若需 VLAN 子接口同口快路径，须将 `ebpf.interfaces` 直接配置为对应 VLAN 子接口名 |
 | **C1-6 (`veth_r2 down` 观察)** | **已观察记录** | 在 `veth_r2 down` 状态下 `bpf_redirect_neigh(ifindex)` 内核 helper 返回值仍为 `TC_ACT_REDIRECT`（Linux 内核推迟至 TC 返回后的 `skb_do_redirect()` 才检测设备 DOWN 并丢弃，因此 `ebpf_drop_redirect_err_total` 仅当 `bpf_redirect_neigh` 参数/标志即时返回非 `TC_ACT_REDIRECT` 时递增） |
-| **C2 (500 万次协议变异 Fuzz)** | **通过** | 针对 `iroh-relay/src/protos/udp.rs` 全部编解码/MAC校验/`rewrite_data_header_in_place` 运行 `5,000,000` 次随机与结构化位翻转变异测试（耗时 `1.914s`，`2,612k iters/s`）：**`panics=0`** |
+| **C2 (协议 Fuzz：`cargo fuzz` + 变异)** | **通过** | ① 官方 `cargo +nightly fuzz`（libFuzzer + ASan，[`iroh-relay/fuzz/`](../iroh-relay/fuzz/Cargo.toml)）：`udp_wire_decode` 执行 **`10,000,000` 次**（耗时 `504s`，`19,841 exec/s`，`cov: 663`，`ft: 1106`）、`relay_v4_frames` 执行 **`2,000,000` 次**（耗时 `65s`，`30,769 exec/s`，`cov: 1316`，`ft: 3066`），全程 **`0 crashes / 0 panics / 0 ASan errors`**；<br>② 此前针对 `udp.rs` 编解码与原地改写跑完 `5,000,000` 次位翻转变异（`1.914s`，**`panics=0`**） |
 
 ---
 
-### 6. 现场清理核查
+### 6. 双机 200G `mlx5_core` 直连：硬件校验和与单核极限 PPS 压测（2026-12-08）
+
+- **测试拓扑与硬件条件**：`<DGX_SPARK_RELAY>`（Relay 侧，Linux `6.17.0-1029-nvidia` `aarch64`）与 `<DGX_SPARK_GEN>`（发包/回环压测端，独立端口 `:18080` / `:13341`，保留对端 `:8001` 原有服务零干扰）通过两对 **200 Gbps `mlx5_core` (ConnectX-7, FW `28.45.4028`)** 直连链路（`enp1s0f0np0` 与 `enP2p1s0f0np0`，驱动启用 `rx-checksumming: on`、`tx-checksumming: on`、`tx-checksum-ip-generic: on`、`rx-udp-gro-forwarding: off`、`net.core.{rmem,wmem}_max=128 MiB`）直连互通。
+- **单核物理隔离方法**：单核极限对比期间，将 Relay 侧两张 `mlx5_core` 网卡均收敛为 `ethtool -L <dev> combined 1`，并将网卡完成队列中断（IRQ）及 `iroh-relay` 进程（`worker_threads = 1`）严格绑定至单颗 `Cortex-X925 @ 3.90 GHz` 核心（CPU 5），消除多核并行干扰（注：`enp1s0f0np0` 串联前置已存在另一 `tcx` 程序，`enP2p1s0f0np0` 仅挂 `iroh_relay_tc_ingress`）；测完已完整恢复 `combined 20` 与默认 IRQ 亲和性，并确认对端 `:8001` 服务无影响。
+
+#### 1) `mlx5_core` 硬件 Offload 与跨网卡路由正确性验证（M1–M4）
+
+| 编号 | 验证场景 | 实测速率与负载 | 端到端一致性 / `tcpdump` / `nstat` / `dmesg` |
+| --- | --- | --- | --- |
+| **M1** | IPv4 `udp.check != 0` (`tx-checksum-ip-generic: on`) | 单流 `955.15 kpps`（`1.605 Gbps`，`0.00%` 丢包） | `tcpdump` 转发回程显示 `[udp sum ok]`，`UdpInCsumErrors_delta=0`，`bad_payload=0` |
+| **M2** | IPv4 `udp.check == 0`（RFC 768 `SO_NO_CHECK`） | 单流 `tx=1,371.71 kpps` / `rx=651.66 kpps` | 校验入站 `[no cksum]` 经 `BPF_F_RECOMPUTE_CSUM` 回写并由对端返回 `[udp sum ok]`，`UdpInCsumErrors_delta=0`，`bad_payload=0` |
+| **M3** | IPv6 `CHECKSUM_COMPLETE`（`enp1s0f0np0`） | 单流 **`1,114.85 kpps`**（`1.873 Gbps`） | `tcpdump` 显示 IPv6 UDP `[udp sum ok]`，`Udp6InCsumErrors_delta=0`，`bad_payload=0` |
+| **M4** | 双 `mlx5` 物理口跨口 `bpf_redirect_neigh`（`enp1s0f0np0 → enP2p1s0f0np0`） | 单流 `rx=635.66 kpps`（`1.068 Gbps`） | `UdpInCsumErrors_delta=0`，`ebpf_drop_redirect_err_total=0`，`bad_payload=0`，全程双机 `dmesg` 零硬件/校验和异常 |
+
+#### 2) 单核极限 PPS（CPU 5 `Cortex-X925` 1 队列）与 20 核多核扩展实测对比
+
+| 测试场景 | 模式与负载条件 | 收端有效转发速率 / 吞吐 | 内核 eBPF 实转发速率 (`dfast_tx`) | Relay CPU 占用 (`usr / sys / soft+irq`) 与进程 jiffies | 说明与效率对比 |
+| --- | --- | --- | --- | --- | --- |
+| **128 B 单核** | WS-only (`8 pairs`) | `6.83 kpps` / `0.009 Gbps` | — | `95.9%` (`64.7% / 29.2% / 2.0%`)，`proc=864` | 用户态 WS/TLS 帧处理打满单核 |
+| **128 B 单核** | Phase 1 用户态 UDP（`8 pairs`，限速梯度） | `150.0 / 300.0` → 峰值 **`440.44 kpps`** (`0.740 Gbps`, `11.9%` 丢包) | — | `@440k`: `93.8%` (`16.4% / 43.6% / 33.8%`)，`proc=623` | **无节流 3.17 Mpps 过载下会陷入 NAPI 软中断活锁，有效转发跌至 `1.37 kpps` (`99.96%` 丢包)** |
+| **128 B 单核** | **Phase 2 `mlx5` TC BPF（单口，8p / 12p）** | **`1,133.32 kpps`** / `1.904 Gbps` | **`1,133.29 kpps`** (8p) / **`1,144.88 kpps`** (12p) | **`92.9%` (`0.0% / 0.0% / 92.9%`)，`proc=1`** | **突破 100 万 PPS 设计指标**；相比 Phase 1 有效峰值提升 **2.57×**，相比 WS 提升 **166×**，进程用户/系统态 jiffies 降低 **99.8%**；在 3.49 Mpps 过载下无活锁 |
+| **128 B 单核** | Phase 2 `mlx5` TC BPF（跨双口 `bpf_redirect_neigh`，8p） | `1,055.43 kpps` / `1.773 Gbps` | `1,055.53 kpps` | `93.0%` (`0.0% / 0.0% / 93.0%`)，`proc=0` | 跨物理网卡邻居解析直转保持百万 PPS 量级 |
+| **1200 B 单核** | WS-only (`8 pairs`) | `33.33 kpps` / `0.331 Gbps` | — | `92.1%` (`51.6% / 32.1% / 8.5%`)，`proc=641` | — |
+| **1200 B 单核** | Phase 1 用户态 UDP（`8 pairs`，限速梯度） | `150.0 / 300.0` → 峰值 **`313.84 kpps`** (`3.219 Gbps`, `37.2%` 丢包) | — | `@314k`: `94.3%` (`12.7% / 37.6% / 44.0%`)，`proc=621` | — |
+| **1200 B 单核** | **Phase 2 `mlx5` TC BPF（单口 / 跨双口，8p）** | `718.83` / **`799.35 kpps`** (**`8.198 Gbps`**) | `873.59` / **`799.67 kpps`** | **`92.6%` (`0.0% / 0.1% / 92.5%`)，`proc=0`** | 吞吐达 Phase 1 的 **2.55×**、WS 的 **24.8×** |
+| **2000 pps 稳态 RTT** | `128 B` / `1200 B`（单核轻载，微秒） | WS `p50=498.1 / 603.7 µs`；P1 `466.5 / 316.4 µs`；P2 `614.1 / 1167.3 µs` | `bad=0`, `via_udp=2000/2000` | `1.6%–3.3%` (`proc=0` in P2) | `enp1s0f0np0` 本地无丢包空载均在 sub-ms~1ms 量级（注：P2 RTT 包含同一张网卡串联前置已有 `tcx` 程序与单一 NAPI 轮询延迟） |
+| **多核 20 队列扩展** | **Phase 2 `mlx5` TC BPF 跨双口（128 B `20p` / 1200 B `16p`）** | **`2,500.23 kpps`** (128B) / **`2,151.16 kpps` (`22.062 Gbps`)** (1200B) | **`2,670.9 kpps`** (128B) / **`2,322.6 kpps` (`23.82 Gbps`)** (1200B) | 进程 **`proc=2`**（几乎零用户态开销） | 多队列横向扩展分别达到 **2.67 Mpps**（小包）与 **23.82 Gbps**（大包），远超常规用户态中继极限 |
+
+---
+
+### 7. 现场清理核查
 
 - **5 台客户端节点**（`<CLIENT_SGP_A_IPV4>`、`<CLIENT_SGP_B_IPV4>`、`<CLIENT_TYO_IPV4>`、`<CLIENT_LAX_IPV4>`、`<CLIENT_NYC_IPV4>`）：已清除 `/tmp/relay-udp-tester` 与所有临时日志、`iptables` 测试规则及临时 `iroh-relay-b1` 进程，北美生产 `:80`/`:7842`/`:443` 零影响。
 - **`<RELAY_SGP_IPV4>`**：已恢复 `net.core.rmem_max=212992`、`net.core.wmem_max=212992`、`net.ipv4.tcp_congestion_control=bbr`、`rx-udp-gro-forwarding: off`、默认 `mq + fq` qdisc、无 `iptables` 测试规则、取消 CPU 核绑定（`0,1`）；`existing-stun-turn-service`（`:3478`/`:3479`）正常，`iroh-relay` 稳定运行于 Phase 2 `tcx` 快路径模式（`NoNewPrivs=1`, `CapEff=0`, `ebpf_fastpath_enabled=1`）。
 - **本地 `local-arm64-dev`**：`sudo -n ip netns list` 为空，临时测试网络命名空间已全部清理。
+- **双机 200G `mlx5_core` 压测环境（`<DGX_SPARK_RELAY>` / `<DGX_SPARK_GEN>`）**：已停止测试 `iroh-relay` 进程并清理 `/tmp/mlx5*`，本机恢复 `enp1s0f0np0` / `enP2p1s0f0np0` `Combined: 20` 队列与全核 IRQ 亲和性，确认仅有宿主机原有非 iroh `tcx` link 保留，对端 `:8001` 服务及 `128 MiB` 默认 socket 缓冲配置保持原样无干扰。

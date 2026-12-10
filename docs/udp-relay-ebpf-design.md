@@ -802,7 +802,7 @@ pub struct FastpathMetrics {
 - `iroh-relay/src/server/http_server.rs`：检查 `Inner::offered` 对 `V4` 的 `relay_urls` 前置约束与升级协商。
 - `iroh-relay/src/protos/common.rs`：在 `FrameType` 新增 `UdpSessionConfig = 14`、`UdpSessionControl = 15`、`UdpStateReport = 16`。
 - `iroh-relay/src/protos/relay.rs`：扩展 `RelayToClientMsg` / `ClientToRelayMsg` 支持新控制帧、前向兼容与版本校验。
-- `iroh-relay/src/protos/udp.rs`（新增）：实现 UDP 线缆报文（`Data` / `BindReq` / `BindChallenge` / `BindConfirm` / `BindAck` / `Ping` / `Pong`）零拷贝编解码与统一方向域分离 BLAKE3 MAC 校验。
+- `iroh-relay/src/protos/udp.rs`（新增）& `iroh-relay/fuzz/`（新增 `cargo fuzz` crate，含 `udp_wire_decode` 与 `relay_v4_frames` 目标）：实现 UDP 线缆报文（`Data` / `BindReq` / `BindChallenge` / `BindConfirm` / `BindAck` / `Ping` / `Pong`）零拷贝编解码、统一方向域分离 BLAKE3 MAC 校验与 `libFuzzer + ASan` 覆盖引导模糊测试。
 - `iroh-relay/src/client.rs` & `iroh-relay/src/client/conn.rs`：在 `Conn` 内集成 `RelayUdpMode`（含 `proxy_url` 默认禁用）、SSRF 过滤、两步绑定、流量驱动快速探活、MTU 严格丢弃、迟滞防抖与状态机。
 - `iroh-relay/src/server.rs` & `iroh-relay/src/main.rs`：在 `ServerConfig` 新增 `udp_relay: Option<UdpRelayConfig>` 及 TOML 配置解析与启停管理。
 - `iroh-relay/src/server/udp.rs`（新增）：`SO_REUSEPORT` 多 worker UDP 收发任务、`IP_PKTINFO`/`IPV6_RECVPKTINFO` 解析与慢路径分发器。

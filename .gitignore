@@ -3,3 +3,6 @@
 iroh.config.toml
 /.patchbay
 iroh-relay-ebpf/target/
+iroh-relay/fuzz/target/
+iroh-relay/fuzz/corpus/
+iroh-relay/fuzz/artifacts/

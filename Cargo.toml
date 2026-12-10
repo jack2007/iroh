@@ -8,6 +8,7 @@ members = [
   "iroh-relay",
   "iroh-relay-ebpf-common",
 ]
+exclude = ["iroh-relay/fuzz"]
 resolver = "2"
 
 [profile.release]

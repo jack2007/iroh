@@ -1,0 +1,29 @@
+[package]
+name = "iroh-relay-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+iroh-base = { path = "../../iroh-base", default-features = false, features = ["key", "relay"] }
+iroh-relay = { path = "..", features = ["server", "test-utils"] }
+libfuzzer-sys = "0.4"
+
+[[bin]]
+name = "udp_wire_decode"
+path = "fuzz_targets/udp_wire_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "relay_v4_frames"
+path = "fuzz_targets/relay_v4_frames.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
