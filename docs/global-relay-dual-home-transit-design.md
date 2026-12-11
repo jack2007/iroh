@@ -277,11 +277,69 @@ pub enum TransitStatus {
 }
 ```
 
-### 4.3 `v4` UDP 数据面扩展：`TransitData` 报文（`ver_type = 0x18`）
+### 4.3 `v4` UDP 数据面扩展：`TransitData`（`ver_type = 0x18`）与 L0/L1/L2 UDP 报文头部对照
 
-为了确保 L2 保底流量在 **Peer ↔ 本地 Home Relay** 段依然走裸 UDP、**彻底避免 TCP-over-TCP**，在 [`iroh-relay/src/protos/udp.rs`](../iroh-relay/src/protos/udp.rs)（`UDP_WIRE_VERSION = 1`）扩展 `msg_type = 0x8`（`VER_TYPE_TRANSIT_DATA = 0x18`），采用固定 **44 字节** 头部：
+为了便于核对 **L0（直连）**、**L1（单跳中继）**、**L2（跨中继保底）** 三层路径在 UDP 线缆上的报文封装差异，下面依次给出三者的完整报文头布局及横向核对表。
+
+#### 1) L0：Peer ↔ Peer 直连 UDP 报文头（`0 字节` iroh 封装头）
+
+在 [`iroh/src/socket/transports/ip.rs`](../iroh/src/socket/transports/ip.rs) 中，`IpSender::poll_send` 与 `IpTransport::poll_recv` 直接通过底层 `netwatch::UdpSocket`（`noq_udp`）收发原生 UDP 数据报，**零 iroh 自定义封装头（`0 B` 开销）**；ECN 直接承载于外层 IP 头（IPv4 TOS / IPv6 Traffic Class）。
+
+稳态通信时的 **L0 QUIC Short Header (1-RTT)** 与握手期 **Long Header** 如下（全由 `noq` 按 RFC 9000 / RFC 9001 生成，QNT 打洞探测帧 `PATH_CHALLENGE` 等直接位于加密 QUIC 帧内部）：
 
 ```text
+L0 稳态直连 UDP 线缆布局（IPv4/IPv6 + UDP + RFC 9000 1-RTT Short Header，无 iroh 封装头）
+ 0                   1                   2                   3
+ 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+|          IPv4 (20B) / IPv6 (40B) + UDP Header (8B)            |  外层 L3/L4 头
+|        (ECN 位由操作系统通过 IP_TOS / IPV6_TCLASS 承载)        |
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+|0|1|S|R|R|K|P P|   DCID (Destination Connection ID, 0..20B,     |  QUIC Short Header
++-+-+-+-+-+-+-+-+   noq 默认 8B，首字节 bit7=0 表示 Short)      |  （无 magic/session_id）
+|                       Packet Number (1..4B)                   |
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+|       Protected Payload (加密 QUIC 帧 + 16B AEAD Auth Tag)     |
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+
+注：QUIC Initial/Handshake 等 Long Header 首字节 bit7=1：
+[1|1|T T|X X X X][Version 4B][DCID Len + DCID][SCID Len + SCID][Token/Len][PN][AEAD Payload]
+```
+
+#### 2) L1：Peer ↔ Relay 单跳 `v4` UDP `Data` 报文头（`ver_type = 0x11`，`40 字节`固定头）
+
+在 [`iroh-relay/src/protos/udp.rs`](../iroh-relay/src/protos/udp.rs) 中，既有的 `v4` 单跳中继数据报文（`UdpDataHeader`）携带固定 **40 字节** 头部（`DATA_HEADER_LEN = 40`，`DEFAULT_MAX_UDP_PAYLOAD = 1280`，线缆 UDP 载荷上限 `1320 B`）：
+
+```text
+L1 单跳中继 UDP 线缆布局（Peer <-> Home/Target Relay，`ver_type = 0x11`，40B 头）
+ 0                   1                   2                   3
+ 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+|  magic=0x49   | ver_type=0x11 |      ecn      |   flags (0)   |  [0..4]
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+|                        session_id (u32 BE)                    |  [4..8]
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+|                                                               |
++                                                               +
+|                   endpoint_id (32 bytes)                      |  [8..40]
++                  上行: dst_endpoint_id                        +
+|                  下行: src_endpoint_id                        |
++                                                               +
+|                                                               |
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+|                内层加密 QUIC Datagram Payload                  |  [40..40+N]
+|              (1 <= N <= DEFAULT_MAX_UDP_PAYLOAD=1280)         |
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+```
+
+- **上行/下行原地改写**：Peer 发送上行包时填自己的 `session_id` 与目标 `dst_endpoint_id`；Relay（或 Linux TC eBPF 快路径 `rewrite_data_header_in_place`）查到对端后，**长度保持 40B 不变，仅原地覆写 `session_id` 为目标会话 ID、`endpoint_id` 为来源 `src_endpoint_id`（并按需更新 CE `ecn`）**直接转发。
+
+#### 3) L2：跨中继专线保底 UDP 报文头（接入段 `0x18` `44 字节` + 骨干段 `0x21` `88 字节`）
+
+为了确保 L2 保底流量在 **Peer ↔ 本地 Home Relay** 段依然走裸 UDP、**彻底避免 TCP-over-TCP**，在 [`iroh-relay/src/protos/udp.rs`](../iroh-relay/src/protos/udp.rs)（`UDP_WIRE_VERSION = 1`）扩展 `msg_type = 0x8`（`VER_TYPE_TRANSIT_DATA = 0x18`），在 L1 的 `40B` 基础上仅增加 `[8..12]` 4 字节（`peer_relay_id` + `reserved`），形成固定 **44 字节** 头部；而 Relay 间跨区骨干段（详见 §5.2）则使用 **88 字节** 固定头的 `BackboneData(0x21)`：
+
+```text
+L2 接入段 UDP 线缆布局（Peer <-> 本地 Home Relay，`ver_type = 0x18`，44B 头）
  0                   1                   2                   3
  0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
@@ -300,11 +358,11 @@ pub enum TransitStatus {
 |                                                               |
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 |                内层加密 QUIC Datagram Payload                  |  [44..44+N]
-|                 (1 <= N <= max_transit_payload)               |
+|                 (1 <= N <= max_transit_payload=1240)          |
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 ```
 
-**字段与 MTU 对齐规则**：
+**字段与 eBPF 共存规则**：
 - **上行（Peer A → `Relay_US`）**：`session_id` 为 Peer A 在 `Relay_US` 的 UDP 会话 ID，`peer_relay_id` 为目标 `Relay_CN` 的 `relay_id`，`endpoint_id` 为 `Peer_B`。
 - **下行（`Relay_CN` → Peer B）**：`session_id` 为 Peer B 在 `Relay_CN` 的 UDP 会话 ID，`peer_relay_id` 为来源 `Relay_US` 的 `relay_id`，`endpoint_id` 为 `Peer_A`。
 - **与现有 Linux TC eBPF 快路径无缝共存**（[`iroh-relay-ebpf/src/common.h`](../iroh-relay-ebpf/src/common.h)、[`iroh-relay-ebpf/src/relay_tc.bpf.c`](../iroh-relay-ebpf/src/relay_tc.bpf.c)、[`iroh-relay-ebpf-common/src/lib.rs`](../iroh-relay-ebpf-common/src/lib.rs)）：
@@ -315,6 +373,20 @@ pub enum TransitStatus {
      - 递增 `m->pass_transit += 1` 并直接返回 `TC_ACT_OK` 交用户态 `UdpRelaySender` 慢路径处理（**不进 50 pps 控制包限速表**，由用户态执行完整的源地址校验、跨境令牌桶限速、MAC 签名与专线 UDP 直转）。
   3. 长度兼容：`44 + max_transit_payload(1240) = 1284 <= max_wire_udp_payload(1320)`，直接通过 eBPF 第 3 步 `RelayEbpfConfig::max_udp_payload` 线缆长度校验，不需放宽现有单机 eBPF 上限。
   4. **严格 MTU 保护**：客户端在 L2 `UdpActive` 状态下，单包内层载荷超过 `max_transit_payload`（默认 `1240`）时，同样**直接丢弃并计入 `relay_udp_packets_dropped_mtu`**，严禁静默回落 WS。
+
+#### 4) L0 / L1 / L2 UDP 报文头部横向核对表
+
+| 核对维度 | L0：Peer ↔ Peer 直连 | L1：Peer ↔ Relay 单跳 (`0x11`) | L2 接入段：Peer ↔ Home Relay (`0x18`) | L2 骨干段：Relay ↔ Relay (`0x21`, 见 §5.2) |
+| :--- | :--- | :--- | :--- | :--- |
+| **iroh 附加头部长度** | **`0 B`**（裸标准 QUIC 报文） | **`40 B`** | **`44 B`**（仅在 L1 基础上 +4B） | **`88 B`**（72B 路由头 + 16B MAC；`auth_mode="none"` 为 `72 B`） |
+| **`magic` / `ver_type`** | 无（首字节为 RFC 9000 QUIC Flags） | `0x49` / `0x11` | `0x49` / `0x18` | `0x49` / `0x21` |
+| **会话与路由标识字段** | 仅 QUIC `DCID`（默认 `8 B`） | `session_id(4B)` + `endpoint_id(32B)` | `session_id(4B)` + `peer_relay_id(2B)` + `reserved(2B)` + `endpoint_id(32B)` | `flags(1B)` + `key_id(1B)` + `src/dst_relay_id(4B)` + `src/dst_endpoint_id(64B)` |
+| **ECN 承载方式** | 外层 IP TOS / Traffic Class | `hdr[2]` `ecn` 字节 | `hdr[2]` `ecn` 字节 | `hdr[2]` `flags` bit 1..2（并还原至下行 `hdr[2]`） |
+| **外层鉴权与防伪造** | 内层 QUIC AEAD + TLS 1.3 RPK | `SESSION_MAP` 源五元组绑定 + 覆写 `src_endpoint_id` | `SESSION_MAP` 绑定 + 入口强制覆写 `src_endpoint_id` | **16B BLAKE3-Keyed MAC** + `(src_ip, src_relay_id)` 绑定 + 安全组 |
+| **eBPF 快路径处理** | 不经过 Relay | **TC eBPF 内核原地改头直转** | TC eBPF 鉴权/校验后 `TC_ACT_OK` 放行用户态（跳过 50pps 限速） | 用户态私网直转（定长头保留后续 XDP/TC 加速空间） |
+| **内层 QUIC 载荷上限** | 跟随路径 MTU 探测（典型 `<= 1200..1452 B`） | **`1280 B`**（`DEFAULT_MAX_UDP_PAYLOAD`） | **`1240 B`**（`max_transit_payload`） | **`1240 B`**（`max_transit_payload`） |
+| **线缆 UDP 载荷总长上限** | `= 内层 QUIC 报文长度` | **`1320 B`** | **`1284 B`**（`<= 1320 B` 直接过 eBPF 长度校验） | **`1328 B`**（无 MAC 时 `1312 B`） |
+| **外层 IP/UDP 总长（IPv4 / IPv6）** | QUIC 长 + `28 B` / `48 B` | `<= 1348 B` / `1368 B` | `<= 1312 B` / `1332 B` | `<= 1356 B` / `1376 B`（1420B 隧道下亦零分片） |
 
 ---
 
