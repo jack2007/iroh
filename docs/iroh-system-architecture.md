@@ -167,7 +167,7 @@ sequenceDiagram
     else everyone / allowlist / denylist / shared_token
         HomeRelay->>HomeRelay: 本地 AccessControl::on_connect 校验
     end
-    HomeRelay-->>Peer: ServerConfirmsAuth (注册进 Clients; endpoint.online().await 返回)
+    HomeRelay-->>Peer: ServerConfirmsAuth (注册进 Clients，endpoint.online().await 返回)
 
     Note over Peer,HomeRelay: 阶段 4 (iroh-relay-v4): UDP 数据面两步绑定与 eBPF 激活 (非阻塞)
     HomeRelay->>HomeRelay: 预写入 eBPF SESSION_MAP[session_id] (FLAG_UNBOUND)
@@ -295,7 +295,7 @@ sequenceDiagram
     Note over PeerA,PeerB: 阶段 5: Multipath 路径验证、无缝直连升级与 Relay 热备
     PeerA<<-->>PeerB: 至少一条直连 UDP 路径验证成功 (NoqPathEvent::Established)
     PeerA->>PeerA: BiasedRttPathSelector 选路 (Primary 直连 > Backup Relay)
-    PeerA->>PeerB: 直连路径置 PathStatus::Available; Relay_B 退为 PathStatus::Backup 热备
+    PeerA->>PeerB: 直连路径置 PathStatus::Available，Relay_B 退为 PathStatus::Backup 热备
     Note over PeerA,PeerB: 业务 Stream/Datagram 无感知零丢包迁移至直连路径, 流量不再经过 Relay_B
 ```
 
