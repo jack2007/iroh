@@ -1,6 +1,6 @@
 [package]
 name = "iroh-relay"
-version = "1.6.0"
+version = "1.7.0"
 edition = "2024"
 readme = "README.md"
 description = "Iroh's relay server and client"
@@ -33,8 +33,8 @@ http = "1"
 http-body-util = "0.1.0"
 hyper = { version = "1", features = ["server", "client", "http1"] }
 hyper-util = "0.1.1"
-iroh-base = { version = "1.6.0", path = "../iroh-base", default-features = false, features = ["key", "relay"] }
-iroh-dns = { version = "1.6.0", path = "../iroh-dns" }
+iroh-base = { version = "1.7.0", path = "../iroh-base", default-features = false, features = ["key", "relay"] }
+iroh-dns = { version = "1.7.0", path = "../iroh-dns" }
 iroh-metrics = { version = "1.0.2", default-features = false, optional = true }
 lru = "0.19.0"
 n0-error = "1.0.0"
@@ -42,13 +42,13 @@ n0-future = "0.3"
 num_enum = "0.7"
 percent-encoding = "2.3"
 pin-project = "1"
-postcard = { version = "1", default-features = false, features = [
+postcard = { version = "1.1", default-features = false, features = [
     "alloc",
     "use-std",
     "experimental-derive",
 ] }
-noq = { version = "1.6.0", default-features = false, features = ["rustls"] }
-noq-proto = { version = "1.6.0", default-features = false }
+noq = { version = "1.7.0", default-features = false, features = ["rustls"] }
+noq-proto = { version = "1.7.0", default-features = false }
 rand = "0.10"
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
 rustls = { version = "0.23.46", default-features = false }
@@ -98,7 +98,7 @@ tokio = { version = "1", features = [
     "io-std",
 ] }
 tokio-websockets = { version = "0.13", features = ["rustls-bring-your-own-connector", "getrandom", "rand", "client", "sha1_smol"] }
-noq-udp = { version = "1.6.0", default-features = false }
+noq-udp = { version = "1.7.0", default-features = false }
 
 # wasm-in-browser dependencies
 [target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies]
@@ -135,7 +135,7 @@ axum = { version = "0.8", features = ["ws"] }
 cfg_aliases = "0.2.2"
 
 [features]
-default = ["metrics", "tls-ring"]
+default = ["metrics", "tls-ring-ml-kem"]
 # Enables fetching TLS trust anchors from the operating system
 platform-verifier = ["dep:rustls-platform-verifier"]
 server = [
@@ -161,7 +161,8 @@ server = [
     "dep:iroh-metrics",
     "iroh-metrics/service",
     "dep:socket2",
-    "tls-ring",
+    "platform-verifier",
+    "tls-ring-ml-kem",
 ]
 ebpf-fastpath = ["server", "dep:aya", "dep:iroh-relay-ebpf-common", "dep:libc"]
 metrics = ["iroh-metrics?/metrics"]
@@ -173,9 +174,14 @@ tls-ring = [
     "tokio-websockets/ring",
     "iroh-dns/tls-ring",
 ]
+# Prefer the post-quantum hybrid key exchange X25519MLKEM768. Implies `tls-ring`.
+tls-ring-ml-kem = ["tls-ring", "noq/ring-ml-kem"]
+# Use aws-lc-rs as the crypto backend, even if `ring` is also enabled.
+# Prefers the post-quantum hybrid key exchange X25519MLKEM768.
 tls-aws-lc-rs = [
     "noq/aws-lc-rs",
     "rustls/aws-lc-rs",
+    "rustls/prefer-post-quantum",
     "tokio-rustls/aws-lc-rs",
     "tokio-websockets/aws_lc_rs",
     "iroh-dns/tls-aws-lc-rs",
